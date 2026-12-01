@@ -792,6 +792,7 @@ void llama_context::sched_new(const sched_params & params) {
     ggml_backend_sched_set_copy_callback(sched.get(), sched_copy_experts, this);
     ggml_backend_sched_set_realloc_callback(sched.get(), sched_graph_realloc, this);
 
+    sched_dirty      = false;
     sched_params_cur = params;
 }
 
@@ -967,7 +968,14 @@ void llama_context::synchronize() {
         return;
     }
 
-    ggml_backend_sched_synchronize(sched.get());
+    if (!sched_dirty && n_queued_tokens == 0) {
+        return;
+    }
+
+    if (sched_dirty) {
+        ggml_backend_sched_synchronize(sched.get());
+        sched_dirty = false;
+    }
 
     // FIXME: if multiple single tokens are evaluated without a synchronization,
     // the stats will be added to the prompt evaluation stats
@@ -1996,6 +2004,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         GGML_ASSERT(logits.data != nullptr);
 
         ggml_backend_tensor_get_async(backend_res, t_logits, logits.data, 0, n_outputs*n_vocab*sizeof(float));
+        sched_dirty = true;
     }
 
     // extract embeddings
@@ -2051,6 +2060,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
                     GGML_ABORT("unknown pooling type");
                 }
         }
+        sched_dirty = true;
     }
 
     // extract nextn embeddings (hidden state before the final output norm)
@@ -2061,6 +2071,7 @@ int llama_context::encode(const llama_batch_ext & batch_inp) {
         const uint32_t n_embd = hparams.n_embd_out();
         GGML_ASSERT(n_outputs*n_embd <= (int64_t) embd_nextn.size);
         ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn.data, 0, n_outputs*n_embd*sizeof(float));
+        sched_dirty = true;
     }
 
     // TODO: hacky solution
@@ -2429,6 +2440,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                 GGML_ASSERT( n_outputs_prev + n_outputs <= n_outputs_all);
                 GGML_ASSERT((n_outputs_prev + n_outputs)*n_vocab <= (int64_t) logits.size);
                 ggml_backend_tensor_get_async(backend_res, t_logits, logits_out, 0, n_outputs*n_vocab*sizeof(float));
+                sched_dirty = true;
             }
         }
 
@@ -2490,6 +2502,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
                         GGML_ABORT("unknown pooling type");
                     }
             }
+            sched_dirty = true;
         }
 
         // [TAG_EXTRACT_TARGET_EMBEDDINGS]
@@ -2512,6 +2525,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
 
                 GGML_ASSERT((offset + n_rows)*n_embd <= (int64_t) embd_nextn.size);
                 ggml_backend_tensor_get_async(backend_h, t_h_nextn, embd_nextn_out, 0, n_rows*n_embd*sizeof(float));
+                sched_dirty = true;
                 extract_all_idxs = extract_all_idxs || !masked;
             }
         }
@@ -2531,6 +2545,7 @@ int llama_context::decode(const llama_batch_ext & batch_inp) {
             copy_tensor_async_rows(res->t_sampled_logits, sampling.logits,     stride, n_outputs_prev, sched.get(), &sampling.logits_count);
             copy_tensor_async_rows(res->t_sampled_probs,  sampling.probs,      stride, n_outputs_prev, sched.get(), &sampling.probs_count);
             copy_tensor_async_rows(res->t_candidates,     sampling.candidates, stride, n_outputs_prev, sched.get(), &sampling.candidates_count);
+            sched_dirty = true;
         }
 
         n_outputs_prev += n_outputs;
@@ -2814,6 +2829,7 @@ bool llama_context::extract_layer_inputs(const llm_graph_result * res, size_t to
         GGML_ASSERT(backend != nullptr);
         // Tensor-split backends require a zero source offset.
         ggml_backend_tensor_get_async(backend, t, embd_layer_inp[il].data + dst_offset, 0, nbytes);
+        sched_dirty = true;
         extracted = true;
     }
     return extracted;
@@ -3128,6 +3144,7 @@ ggml_status llama_context::graph_compute(
     copy_experts.reset();
 
     auto status = ggml_backend_sched_graph_compute_async(sched.get(), gf);
+    sched_dirty = true;
     if (status != GGML_STATUS_SUCCESS) {
         LLAMA_LOG_ERROR("%s: ggml_backend_sched_graph_compute_async failed with error %d\n", __func__, status);
     }

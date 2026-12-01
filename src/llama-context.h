@@ -406,6 +406,7 @@ private:
     sched_params sched_params_cur;
 
     bool sched_need_reserve = true;
+    bool sched_dirty        = false;
 
     // whether the reserve graph has a logits tensor, set in sched_reserve()
     // true until then, because the first output_reserve() runs before any graph is reserved
