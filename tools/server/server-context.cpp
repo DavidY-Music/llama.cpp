@@ -4472,12 +4472,10 @@ private:
                         }
 
                         // process the last few tokens of the prompt separately in order to allow for a checkpoint to be created.
-                        // create checkpoints that many tokens before the end of the prompt:
-                        //  - 4 + n_ubatch
-                        //  - 4
+                        // create a checkpoint 4 tokens before the end of the prompt
                         // ref: https://github.com/ggml-org/llama.cpp/pull/20288
                         if (do_checkpoint) {
-                            static const int checkpoint_offsets[] = {4 + n_ubatch, 4};
+                            static const int checkpoint_offsets[] = {4};
 
                             bool should_break = false;
                             for (int offset : checkpoint_offsets) {
@@ -4522,9 +4520,8 @@ private:
 
                         slot.init_sampler();
                     } else {
-                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user
-                        // message or we are near the end of the prompt
-                        if (!is_user_start && !near_prompt_end) {
+                        // skip ordinary mid-prompt checkpoints, unless the batch starts a user message
+                        if (!is_user_start) {
                             do_checkpoint = false;
                         }
                     }
