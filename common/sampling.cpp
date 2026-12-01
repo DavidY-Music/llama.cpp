@@ -515,6 +515,28 @@ void common_sampler_accept(struct common_sampler * gsmpl, llama_token token, boo
     gsmpl->prev.push_back(token);
 }
 
+void common_sampler_accept_n(struct common_sampler * gsmpl, const llama_token * tokens, size_t n_tokens, bool is_generated) {
+    if (!gsmpl || !tokens || n_tokens == 0) {
+        return;
+    }
+
+    if (is_generated) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            common_sampler_accept(gsmpl, tokens[i], true);
+        }
+        return;
+    }
+
+    const auto tm = gsmpl->tm();
+
+    llama_sampler_accept_n(gsmpl->chain, tokens, n_tokens);
+
+    const size_t start = n_tokens > gsmpl->prev.capacity ? n_tokens - gsmpl->prev.capacity : 0;
+    for (size_t i = start; i < n_tokens; ++i) {
+        gsmpl->prev.push_back(tokens[i]);
+    }
+}
+
 void common_sampler_reset(struct common_sampler * gsmpl) {
     if (!gsmpl) {
         return;

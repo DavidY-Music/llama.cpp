@@ -883,6 +883,39 @@ struct llama_sampler * llama_sampler_chain_init(struct llama_sampler_chain_param
     );
 }
 
+void llama_sampler_accept_n(struct llama_sampler * smpl, const llama_token * tokens, size_t n_tokens) {
+    if (!smpl || !tokens || n_tokens == 0) {
+        return;
+    }
+
+    if (smpl->iface == &llama_sampler_chain_i) {
+        auto * chain = (llama_sampler_chain *) smpl->ctx;
+
+        time_meas tm(chain->t_sample_us, chain->params.no_perf);
+
+        for (auto & s : chain->samplers) {
+            if (s.ptr && s.ptr->iface->accept) {
+                if (s.ptr->iface == &llama_sampler_chain_i) {
+                    llama_sampler_accept_n(s.ptr, tokens, n_tokens);
+                } else {
+                    for (size_t i = 0; i < n_tokens; ++i) {
+                        s.ptr->iface->accept(s.ptr, tokens[i]);
+                    }
+                }
+            }
+        }
+
+        chain->n_sample += n_tokens;
+        return;
+    }
+
+    if (smpl->iface->accept) {
+        for (size_t i = 0; i < n_tokens; ++i) {
+            smpl->iface->accept(smpl, tokens[i]);
+        }
+    }
+}
+
 uint32_t llama_sampler_backend_n_nodes(const llama_sampler * sampler) {
     GGML_ASSERT(sampler != nullptr);
     GGML_ASSERT(sampler->iface == &llama_sampler_chain_i);
@@ -2891,7 +2924,7 @@ static const char * llama_sampler_penalties_name(const struct llama_sampler * sm
 
 static void llama_sampler_penalties_accept(struct llama_sampler * smpl, llama_token token) {
     auto * ctx = (llama_sampler_penalties *) smpl->ctx;
-    if (ctx->penalty_last_n == 0) {
+    if (ctx->penalty_last_n == 0 || ctx->is_disabled()) {
         return;
     }
 

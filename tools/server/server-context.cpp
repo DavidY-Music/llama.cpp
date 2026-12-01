@@ -491,19 +491,21 @@ struct server_slot {
 
         const int64_t t_start = ggml_time_us();
 
-        int n_text = 0;
+        std::vector<llama_token> text_tokens;
+        text_tokens.reserve(prompt.tokens.size());
 
         for (int i = 0; i < (int) prompt.tokens.size(); i++) {
             const llama_token id = prompt.tokens[i];
 
             if (id != LLAMA_TOKEN_NULL) {
-                common_sampler_accept(smpl.get(), id, false);
-                n_text++;
+                text_tokens.push_back(id);
             }
         }
 
+        common_sampler_accept_n(smpl.get(), text_tokens.data(), text_tokens.size(), false);
+
         SLT_TRC(*this, "init sampler, took %0.2f ms, tokens: text = %d, total = %d\n",
-                (ggml_time_us() - t_start) / 1000.0, n_text, (int) prompt.tokens.size());
+                (ggml_time_us() - t_start) / 1000.0, (int) text_tokens.size(), (int) prompt.tokens.size());
     }
 
     bool need_embd() const {
