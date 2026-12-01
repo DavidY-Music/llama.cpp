@@ -625,8 +625,10 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
     p.meta  = meta.get();
 
     dpct::queue_ptr stream = ctx.stream();
-    // the large register file pays off for 32-row launches from about 4K keys
-    if (NR16 == 2 && ne11 >= 4096) {
+    // the large register file pays off for 32-row launches from about 4K keys; 48-row launches always need it
+    if constexpr (NR16 >= 3) {
+        fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
+    } else if (NR16 == 2 && ne11 >= 4096) {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, true, Q8>(p, nkvh, ne03, stream);
     } else {
         fattn_dpas_kernel<D, NR16, KG, TC, ST, false, Q8>(p, nkvh, ne03, stream);
@@ -666,6 +668,11 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
     // single token decode: staged K/V tiles are faster at long context
     if (D == 256 && ne01 == 1 && G <= 16 && aligned16) {
         fattn_dpas_case<256, 1, 8, 1, 1, Q8>(ctx, dst);
+        return;
+    }
+    // 48-row tile at D=512 keeps ne01*G in 33..48 (e.g. G=8, ne01=5..6) in one query chunk
+    if (D == 512 && ne01 * G > 32 && ne01 * G <= 48) {
+        fattn_dpas_case<512, 3, 4, 2, 0, Q8>(ctx, dst);
         return;
     }
     const bool rows16 = ne01 * G <= 16;
