@@ -650,7 +650,7 @@ void ggml_sycl_rope_fused(ggml_backend_sycl_context &ctx, ggml_tensor *rope,
     ggml_sycl_op_rope_impl<true>(ctx, rope, set_rows);
 }
 
-template <int MAX_P, bool is_neox, bool has_ff>
+template <int MAX_P, bool is_neox, bool has_ff, int ROWS_PER_WG>
 static void rms_norm_mul_rope_sg16_sycl(
     const float * x, const float * mul_w, float * dst,
     const int ne00, const int ne01, const int ne02,
@@ -662,7 +662,6 @@ static void rms_norm_mul_rope_sg16_sycl(
     const float ext_factor, const float attn_factor,
     const rope_corr_dims corr_dims, const float * freq_factors,
     dpct::queue_ptr stream) {
-    constexpr int ROWS_PER_WG = 4;
     constexpr int WG_SIZE     = ROWS_PER_WG * 16;
     const int64_t n_wg        = (nr + ROWS_PER_WG - 1) / ROWS_PER_WG;
     const int     n_pairs     = ne00 / 2;
@@ -749,6 +748,32 @@ static void rms_norm_mul_rope_sg16_sycl(
     });
 }
 
+template <int MAX_P, bool is_neox, bool has_ff>
+static void dispatch_rms_norm_mul_rope_sg16_p(
+    const float * x, const float * mul_w, float * dst,
+    const int ne00, const int ne01, const int ne02,
+    const int64_t s01, const int64_t s02, const int64_t s03,
+    const int64_t s1,  const int64_t s2,  const int64_t s3,
+    const int64_t nr, const float eps,
+    const int n_dims, const int n_offs, const int32_t * pos,
+    const float freq_scale, const float freq_base,
+    const float ext_factor, const float attn_factor,
+    const rope_corr_dims corr_dims, const float * freq_factors,
+    dpct::queue_ptr stream) {
+    // 1 row per work-group raises CU occupancy on small decode/verify batches
+    if (nr <= 512) {
+        rms_norm_mul_rope_sg16_sycl<MAX_P, is_neox, has_ff, 1>(
+            x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
+            n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
+            corr_dims, freq_factors, stream);
+    } else {
+        rms_norm_mul_rope_sg16_sycl<MAX_P, is_neox, has_ff, 4>(
+            x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
+            n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
+            corr_dims, freq_factors, stream);
+    }
+}
+
 template <bool is_neox, bool has_ff>
 static void dispatch_rms_norm_mul_rope_sg16(
     const float * x, const float * mul_w, float * dst,
@@ -762,12 +787,12 @@ static void dispatch_rms_norm_mul_rope_sg16(
     const rope_corr_dims corr_dims, const float * freq_factors,
     dpct::queue_ptr stream) {
     if (ne00 <= 256) {
-        rms_norm_mul_rope_sg16_sycl<8, is_neox, has_ff>(
+        dispatch_rms_norm_mul_rope_sg16_p<8, is_neox, has_ff>(
             x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
             n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
             corr_dims, freq_factors, stream);
     } else {
-        rms_norm_mul_rope_sg16_sycl<16, is_neox, has_ff>(
+        dispatch_rms_norm_mul_rope_sg16_p<16, is_neox, has_ff>(
             x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
             n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
             corr_dims, freq_factors, stream);

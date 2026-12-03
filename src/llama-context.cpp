@@ -1651,8 +1651,8 @@ bool llama_context::h_nextn_dev_alloc() {
     };
     ctx_h_nextn_dev.reset(ggml_init(params));
 
-    // reserve at least 6 scratch rows above n_batch before the sink row
-    const uint32_t n_scratch_rows = std::max<uint32_t>(cparams.n_seq_max, 6);
+    // reserve at least 16 scratch rows above n_batch before the sink row
+    const uint32_t n_scratch_rows = std::max<uint32_t>(cparams.n_seq_max, 16);
     h_nextn_dev = ggml_new_tensor_2d(ctx_h_nextn_dev.get(), GGML_TYPE_F32, model.hparams.n_embd_out(), cparams.n_batch + n_scratch_rows + 1);
     ggml_set_name(h_nextn_dev, "h_nextn_dev");
 

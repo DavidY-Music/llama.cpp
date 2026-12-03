@@ -1459,6 +1459,9 @@ private:
             } else if (params_base.n_batch < params_base.speculative.tree_verify_max) {
                 ineligible_reason = string_format("n_batch=%d < tree_verify_max=%d",
                         params_base.n_batch, params_base.speculative.tree_verify_max);
+            } else if (params_base.n_ubatch > 0 && params_base.n_ubatch < params_base.speculative.tree_verify_max) {
+                ineligible_reason = string_format("n_ubatch=%d < tree_verify_max=%d",
+                        params_base.n_ubatch, params_base.speculative.tree_verify_max);
             }
 
             if (!ineligible_reason.empty()) {
@@ -1469,7 +1472,7 @@ private:
                     (desired_tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ROOT ||
                      desired_tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ANY)
                     ? std::min(desired_tree_max_branches, 2)
-                    : std::min(desired_tree_max_branches, 3);
+                    : std::min(desired_tree_max_branches, 6);
 
                 std::string headroom_reason;
                 if (common_check_tree_mtp_vram_headroom(params_base, req_branches, 1024ULL * 1024 * 1024, headroom_reason)) {

@@ -1363,7 +1363,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
                               const int       ldd,
                               const int       glu_op,
                               dpct::queue_ptr stream) {
-    constexpr int chunk_max = (FUSED && !std::is_same_v<T, TG>) ? 8 : (FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK);
+    constexpr int chunk_max = FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
     for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
         const int    n  = std::min(chunk_max, ncols_dst - c0);
         const char * y  = vy + (size_t) c0 * stride_y_bytes;
@@ -1386,7 +1386,7 @@ static void xmx_mul_mat_ncols(const void *    vx,
             // short row variants are for tests, not built for the wide tiles
 #define XMX_CASE_WIDE(N)                                                                                             \
     case N:                                                                                                          \
-        if constexpr (!T::short_rows && (!FUSED || (std::is_same_v<T, TG> && N <= XMX_FUSED_CHUNK))) {               \
+        if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                            \
             xmx_mul_mat_launch<T, N, FUSED, TG>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
         }                                                                                                            \
         break

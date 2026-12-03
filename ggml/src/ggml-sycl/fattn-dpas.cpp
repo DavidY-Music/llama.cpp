@@ -838,8 +838,8 @@ template <bool Q8> static void fattn_dpas_dispatch(ggml_backend_sycl_context & c
         fattn_dpas_case<512, 3, 8, 3, 0, Q8>(ctx, dst);
         return;
     }
-    // 64-row tile at D=512 keeps ne01*G in 49..64 (e.g. G=8, ne01=7..8) in one query chunk
-    if (D == 512 && ne01 * G > 48 && ne01 * G <= 64) {
+    // 64-row tile at D=512 keeps up to 64 query rows per work-group (fewer query chunks than NR16=2 past 64 rows)
+    if (D == 512 && ne01 * G > 48) {
         fattn_dpas_case<512, 4, 4, 2, 0, Q8>(ctx, dst);
         return;
     }

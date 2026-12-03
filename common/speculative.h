@@ -69,7 +69,7 @@ struct common_speculative_tree_node {
 
 struct common_speculative_tree {
     std::vector<common_speculative_tree_node> nodes; // node 0 = root (id_last)
-    int32_t max_branches = 1;                        // 1..3 active branches in this tree
+    int32_t max_branches = 1;                        // 1..6 active branches in this tree
     int32_t n_dft_steps  = 0;                        // frontier steps executed
     bool    probabilistic = false;
     std::vector<std::vector<llama_token_data>> node_q;
@@ -112,7 +112,8 @@ bool common_speculative_build_tree(
     common_speculative_tree & out_tree,
     std::vector<int32_t> * out_in_h_rows = nullptr,
     int32_t root_h_row = 0,
-    const int32_t (*scratch_bank)[3] = nullptr,
+    const int32_t * scratch_rows = nullptr,
+    int32_t scratch_stride = 0,
     const common_speculative_tree_ev_params * ev_params = nullptr);
 
 // build a probabilistic speculative draft tree using without-replacement root sampling
@@ -126,7 +127,8 @@ bool common_speculative_build_tree_probabilistic(
     common_speculative_tree & out_tree,
     std::vector<int32_t> * out_in_h_rows = nullptr,
     int32_t root_h_row = 0,
-    const int32_t (*scratch_bank)[3] = nullptr,
+    const int32_t * scratch_rows = nullptr,
+    int32_t scratch_stride = 0,
     const common_speculative_tree_ev_params * ev_params = nullptr);
 
 struct common_speculative_draft_params {

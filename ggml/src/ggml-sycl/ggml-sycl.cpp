@@ -3996,7 +3996,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                     if (cached != nullptr) {
                         dev[i].src1_ddq = static_cast<char *>(cached);
                         q8_1_cached_hit = true;
-                    } else if (nrows1 <= 80 && q8_1_bytes <= ggml_backend_sycl_context::SYCL_SRC1_Q8_1_CACHE_MAX_BYTES) {
+                    } else if (nrows1 <= g_ggml_sycl_xmx_max_cols &&
+                               q8_1_bytes <= ggml_backend_sycl_context::SYCL_SRC1_Q8_1_CACHE_MAX_BYTES) {
                         void * cache_buf = ctx.ensure_src1_q8_1_cache_alloc(stream);
                         if (cache_buf != nullptr) {
                             dev[i].src1_ddq = static_cast<char *>(cache_buf);
@@ -4120,8 +4121,8 @@ static void ggml_sycl_op_mul_mat(ggml_backend_sycl_context & ctx, const ggml_ten
                         scope_op_debug_print scope_dbg_print(__func__, "/quantize_row_q8_1_sycl", dst,
                                                              /*num_src=*/2, " : converting src1 to Q8_1");
                         try {
-                            quantize_row_q8_1_sycl<quantize_q8_1>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
-                                                                  src1_padded_col_size, stream);
+                            quantize_row_q8_1_sycl<quantize_f>(src1_ddf_i, src1_ddq_i, ne10, src1_ncols,
+                                                               src1_padded_col_size, stream);
                         } catch (const sycl::exception & exc) {
                             std::cerr << "Quantize_row_q8_1_sycl error" << exc.what()
                                       << "Exception caught at file:" << __FILE__ << ", line:" << __LINE__ << std::endl;
@@ -5309,14 +5310,18 @@ static bool should_reorder_tensor(ggml_backend_sycl_context& ctx, const ggml_ten
     return g_ggml_sycl_enable_optimize && //allow optimize, controlled by $GGML_SYCL_ENABLE_OPT
            ctx.opt_feature.reorder &&      //allow this device due to good perf, skip the devices with bad perf.
            dst->op == GGML_OP_MUL_MAT &&   //limit to some supported cases of Q4_0, to do for more cases.
-           // ne[1] <= 8 so multi-column decode (spec / MTP verify) also bootstraps the reorder;
-           // all reorderable types have a _switch_ncols kernel.
-           dst->src[1]->ne[1] <= 8 && dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
+           // Allow up to max(8, g_ggml_sycl_xmx_max_cols) columns so cold XMX batches also bootstrap the reorder.
+           dst->src[1]->ne[1] <= std::max(8, g_ggml_sycl_xmx_max_cols) &&
+           dst->src[1]->ne[2]==1 && dst->src[1]->ne[3]==1;
 }
 
 static void opt_for_reorder(ggml_backend_sycl_context * ctx, const ggml_tensor * src0, const ggml_tensor * /* src1 */,
                             ggml_tensor * dst, mul_mat_algo mm_algorithm) {
     if (!should_reorder_tensor(*ctx, dst)) {
+        return;
+    }
+
+    if (!src0->data || !src0->buffer || ggml_backend_buffer_is_sycl_split(src0->buffer) || !ggml_is_contiguous(src0)) {
         return;
     }
 
@@ -5385,24 +5390,37 @@ static bool can_use_dequantize_mul_mat_vec(const ggml_tensor * src0, const ggml_
            src0->ne[0] % dmmv_x_required == 0 && src1->ne[1] == 1;
 }
 
-// reordered weights of the types in ggml_sycl_xmx_supports_type() take the XMX kernel for wider batches
-static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_tensor * src1) {
+// Weights of ggml_sycl_xmx_supports_type() take XMX for wider batches (already reordered or cold-eligible).
+static bool can_use_xmx_batch(int device, const ggml_tensor * src0, const ggml_tensor * src1, bool allow_cold = true) {
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
     const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(src0->extra);
-    return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && extra &&
-           extra->optimized_feature.reorder && src1->ne[1] <= g_ggml_sycl_xmx_max_cols && src1->ne[2] == 1 &&
-           src1->ne[3] == 1;
+    const bool   reordered_or_eligible =
+        extra != nullptr &&
+        (extra->optimized_feature.reorder ||
+         (allow_cold && g_ggml_sycl_enable_optimize &&
+          ggml_sycl_info().devices[device].opt_feature.reorder &&
+          ggml_sycl_supports_reorder_mmvq(src0->type)));
+    return ggml_sycl_xmx_enabled(device) && ggml_sycl_xmx_supports_type(src0->type) && reordered_or_eligible &&
+           src0->data != nullptr && src0->buffer != nullptr && !ggml_backend_buffer_is_sycl_split(src0->buffer) &&
+           ggml_is_contiguous(src0) && src0->ne[2] == 1 && src0->ne[3] == 1 &&
+           (src0->ne[0] % QK_K) == 0 &&
+           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || src0->ne[0] >= 4 * QK_K) &&
+           (uintptr_t) src0->data % 64 == 0 &&
+           src1->ne[1] >= ggml_sycl_xmx_min_cols(src0->type) &&
+           src1->ne[1] <= g_ggml_sycl_xmx_max_cols && src1->ne[2] == 1 && src1->ne[3] == 1;
 #else
     GGML_UNUSED(device);
     GGML_UNUSED(src0);
     GGML_UNUSED(src1);
+    GGML_UNUSED(allow_cold);
     return false;
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 }
 
 static bool can_use_mul_mat_vec_q(int device, const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
     return ggml_is_quantized(src0->type) && src1->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
-           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE || can_use_xmx_batch(device, src0, src1));
+           (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE ||
+            can_use_xmx_batch(device, src0, src1, dst != nullptr && dst->op == GGML_OP_MUL_MAT));
 }
 
 static bool can_use_mul_mat_q(const ggml_tensor * src0, const ggml_tensor * src1, ggml_tensor * dst) {
@@ -5456,7 +5474,8 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
 
     // check data types and tensor shapes for custom matrix multiplication kernels:
     bool use_dequantize_mul_mat_vec = can_use_dequantize_mul_mat_vec(src0, src1, dst);
-    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 && can_use_xmx_batch(ctx.device, src0, src1)) {
+    if (src1->ne[1] == 1 && ggml_sycl_xmx_min_cols(src0->type) == 1 &&
+        can_use_xmx_batch(ctx.device, src0, src1, dst->op == GGML_OP_MUL_MAT)) {
         use_dequantize_mul_mat_vec = false;
     }
 #ifdef GGML_SYCL_F16
@@ -5505,18 +5524,27 @@ static void ggml_sycl_mul_mat(ggml_backend_sycl_context & ctx, const ggml_tensor
     } else if (use_dequantize_mul_mat_vec) {
         opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::DMMV);
         ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_dequantize_mul_mat_vec);
-    } else if (use_mul_mat_vec_q) {
-        opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
-        ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
-        if (extra && extra->optimized_feature.reorder) {
-            ggml_sycl_op_mul_mat<quantize_and_reorder_q8_1_soa>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
-        } else {
-            ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
-        }
-    } else if (use_mul_mat_q) {
-        ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
     } else {
-        ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
+        bool dispatched_mmvq = false;
+        if (use_mul_mat_vec_q) {
+            opt_for_reorder(&ctx, src0, src1, dst, mul_mat_algo::MMVQ);
+            ggml_tensor_extra_gpu * extra = static_cast<ggml_tensor_extra_gpu *>(src0->extra);
+            if (extra && extra->optimized_feature.reorder) {
+                ggml_sycl_op_mul_mat<quantize_and_reorder_q8_1_soa>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
+                dispatched_mmvq = true;
+            } else if (src1->ne[1] <= MMVQ_MAX_BATCH_SIZE) {
+                // Plain MMVQ only covers up to MMVQ_MAX_BATCH_SIZE columns; wider batches must fall back if reorder failed.
+                ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_vec_q);
+                dispatched_mmvq = true;
+            }
+        }
+        if (!dispatched_mmvq) {
+            if (use_mul_mat_q) {
+                ggml_sycl_op_mul_mat<quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_q);
+            } else {
+                ggml_sycl_op_mul_mat<no_quantize_q8_1>(ctx, src0, src1, dst, ggml_sycl_op_mul_mat_sycl);
+            }
+        }
     }
 }
 
@@ -5572,6 +5600,12 @@ static bool ggml_sycl_mul_mat_glu_xmx(ggml_backend_sycl_context & ctx,
                                       const ggml_tensor *         wu,
                                       const ggml_tensor *         wg,
                                       const ggml_tensor *         act) {
+    const auto * extra_u = static_cast<const ggml_tensor_extra_gpu *>(wu->extra);
+    const auto * extra_g = static_cast<const ggml_tensor_extra_gpu *>(wg->extra);
+    if (!extra_u || !extra_g || !extra_u->optimized_feature.reorder || !extra_g->optimized_feature.reorder) {
+        return false;
+    }
+
     const int64_t ne00 = wu->ne[0];
     const int64_t ne11 = act->ne[1];
 
@@ -5962,11 +5996,11 @@ static bool ggml_sycl_mul_mat_glu_fused(ggml_backend_sycl_context & ctx, ggml_cg
                            (wu->type == GGML_TYPE_Q6_K && wg->type == GGML_TYPE_Q4_K);
     const int  xmx_min_cols = std::max(ggml_sycl_xmx_min_cols(wu->type), ggml_sycl_xmx_min_cols(wg->type));
     if ((xmx_same || xmx_mixed) && gate->src[1] == act &&
-        act->ne[1] >= xmx_min_cols && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols) {
+        act->ne[1] >= xmx_min_cols && act->ne[1] <= g_ggml_sycl_xmx_glu_max_cols &&
+        can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act)) {
         opt_for_reorder(&ctx, wu, act, up, mul_mat_algo::MMVQ);
         opt_for_reorder(&ctx, wg, act, gate, mul_mat_algo::MMVQ);
-        if (can_use_xmx_batch(ctx.device, wu, act) && can_use_xmx_batch(ctx.device, wg, act) &&
-            ggml_sycl_mul_mat_glu_xmx(ctx, glu, up, wu, wg, act)) {
+        if (ggml_sycl_mul_mat_glu_xmx(ctx, glu, up, wu, wg, act)) {
             return true;
         }
     }
@@ -7444,11 +7478,10 @@ static bool try_arm_src1_q8_1_cache(
                     g_ggml_sycl_enable_esimd && ne11 == 1 && ggml_sycl_supports_reorder_esimd(w->type);
                 const auto * extra = static_cast<const ggml_tensor_extra_gpu *>(w->extra);
                 const bool   will_reorder =
-                    (extra && extra->optimized_feature.reorder) ||
-                    (should_reorder_tensor(*ctx, nj) && ggml_sycl_supports_reorder_mmvq(w->type));
-                const bool takes_mmvq =
-                    can_use_mul_mat_vec_q(ctx->device, w, s1, nj) ||
-                    (will_reorder && ggml_sycl_xmx_supports_type(w->type) && ne11 <= g_ggml_sycl_xmx_max_cols);
+                    extra != nullptr &&
+                    (extra->optimized_feature.reorder ||
+                     (should_reorder_tensor(*ctx, nj) && ggml_sycl_supports_reorder_mmvq(w->type)));
+                const bool takes_mmvq = can_use_mul_mat_vec_q(ctx->device, w, s1, nj);
                 const bool blocked_by_dmmv =
                     ne11 == 1 && can_use_dequantize_mul_mat_vec(w, s1, nj) &&
                     !(ggml_sycl_xmx_min_cols(w->type) == 1 && ggml_sycl_xmx_enabled(ctx->device) &&

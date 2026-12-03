@@ -4371,20 +4371,20 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_STRATEGY"));
     add_opt(common_arg(
         {"--spec-tree-branches"}, "N",
-        string_format("max branch sequences for tree speculative decoding (1..3, 1 = linear, default: %d)", params.speculative.tree_max_branches),
+        string_format("max branch sequences for tree speculative decoding (1..6, 1 = linear, default: %d)", params.speculative.tree_max_branches),
         [](common_params & params, int value) {
-            if (value < 1 || value > 3) {
-                throw std::invalid_argument("spec-tree-branches must be between 1 and 3 inclusive");
+            if (value < 1 || value > 6) {
+                throw std::invalid_argument("spec-tree-branches must be between 1 and 6 inclusive");
             }
             params.speculative.tree_max_branches = value;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_BRANCHES"));
     add_opt(common_arg(
         {"--spec-tree-verify-max"}, "N",
-        string_format("max target verify tokens including root for tree speculative decoding (2..8, default: %d)", params.speculative.tree_verify_max),
+        string_format("max target verify tokens including root for tree speculative decoding (2..16, default: %d)", params.speculative.tree_verify_max),
         [](common_params & params, int value) {
-            if (value < 2 || value > 8) {
-                throw std::invalid_argument("spec-tree-verify-max must be between 2 and 8 inclusive");
+            if (value < 2 || value > 16) {
+                throw std::invalid_argument("spec-tree-verify-max must be between 2 and 16 inclusive");
             }
             params.speculative.tree_verify_max = value;
         }

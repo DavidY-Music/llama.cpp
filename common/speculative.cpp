@@ -149,6 +149,7 @@ static float b70_t_tgt_n(int32_t n, float ctx) {
     static constexpr float n1_vals[4]     = { 41.40f, 46.20f, 47.65f, 53.65f };
     static constexpr float cliff_vals[4]  = { 1.35f,  3.10f,  3.60f,  6.70f  };
     static constexpr float step78_vals[4] = { 0.30f,  0.45f,  0.55f,  0.85f  };
+    static constexpr float step89_vals[4] = { 2.5f,   3.2f,   5.5f,   10.5f  };
     const float n1 = b70_interp(ctx, n1_vals);
     const float s  = b70_slope_1_6(ctx);
     if (n <= 6) {
@@ -159,7 +160,13 @@ static float b70_t_tgt_n(int32_t n, float ctx) {
     if (n == 7) {
         return n6 + cliff + 0.25f;
     }
-    return n6 + cliff + b70_interp(ctx, step78_vals);
+    const float t8 = n6 + cliff + b70_interp(ctx, step78_vals);
+    if (n <= 8) {
+        return t8;
+    }
+    const float step_8_9 = b70_interp(ctx, step89_vals);
+    const float slope_9  = std::max(0.25f, s * 0.90f);
+    return t8 + step_8_9 + (float) (n - 9) * slope_9;
 }
 
 static float b70_tps_est(float ctx, bool is_greedy) {
@@ -172,7 +179,26 @@ static float b70_depth_discount(int32_t d_1idx, bool is_greedy) {
     static constexpr float greedy_tbl[7] = { 1.00f, 1.00f, 1.00f, 1.00f, 0.98f, 0.96f, 0.95f };
     static constexpr float samp_tbl[7]   = { 0.94f, 0.87f, 0.77f, 0.66f, 0.57f, 0.48f, 0.40f };
     const int32_t idx = std::max<int32_t>(0, std::min<int32_t>(6, d_1idx - 1));
-    return is_greedy ? greedy_tbl[idx] : samp_tbl[idx];
+    const float base = is_greedy ? greedy_tbl[idx] : samp_tbl[idx];
+    if (d_1idx <= 7) {
+        return base;
+    }
+    return std::max(0.25f, base * std::pow(0.93f, (float) std::min<int32_t>(d_1idx - 7, 8)));
+}
+
+static float b70_v_dt_cont(int32_t drafted, float exp_nodes_cont, float ctx) {
+    if (drafted < 6) {
+        return b70_slope_1_6(ctx) * exp_nodes_cont;
+    }
+    const int32_t cur_v     = 1 + drafted;
+    const float   end_v_f   = std::min<float>(16.0f, (float) cur_v + exp_nodes_cont);
+    const int32_t end_v_lo  = (int32_t) std::floor(end_v_f);
+    const float   end_v_rem = end_v_f - (float) end_v_lo;
+    float t_end = b70_t_tgt_n(end_v_lo, ctx);
+    if (end_v_rem > 0.0f && end_v_lo < 16) {
+        t_end += end_v_rem * (b70_t_tgt_n(end_v_lo + 1, ctx) - b70_t_tgt_n(end_v_lo, ctx));
+    }
+    return std::max(0.0f, t_end - b70_t_tgt_n(cur_v, ctx));
 }
 
 const std::map<std::string, common_speculative_type> common_speculative_type_from_name_map = {
@@ -2103,7 +2129,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return std::min(tree_max_branches, 2);
         }
         if (tree_strategy == COMMON_SPECULATIVE_TREE_BEST_FIRST) {
-            return std::min(tree_max_branches, 3);
+            return std::min(tree_max_branches, 6);
         }
         return 1;
     }
@@ -2114,6 +2140,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                tree_strategy != COMMON_SPECULATIVE_TREE_NONE &&
                tree_max_branches >= 2 &&
                eff_branches >= 2 &&
+               eff_branches <= 6 &&
+               tree_verify_max >= 2 &&
+               tree_verify_max <= 16 &&
                n_seq == 1 &&
                is_mem_shared &&
                dev_rows &&
@@ -2121,6 +2150,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                !chain_heads &&
                n_batch_tgt >= tree_verify_max &&
                params.ctx_tgt != nullptr &&
+               llama_n_ubatch(params.ctx_tgt) >= (uint32_t) tree_verify_max &&
                llama_n_seq_max(params.ctx_tgt) >= 1;
     }
 
@@ -2702,6 +2732,18 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         tree->probabilistic = false;
 
         int32_t max_draft = tree_n_max;
+        if (tree_verify_max > 8) {
+            int32_t eff_verify_max = tree_verify_max;
+            if (dp.pos0 >= 49152) {
+                eff_verify_max = 8;
+            } else if (dp.pos0 > 16384) {
+                eff_verify_max = std::max<int32_t>(8, (int32_t) std::lround(
+                        (double) tree_verify_max -
+                        ((double) (tree_verify_max - 8) * (double) (dp.pos0 - 16384)) /
+                        (double) (49152 - 16384)));
+            }
+            max_draft = std::min(max_draft, std::max(0, eff_verify_max - 1));
+        }
         if (dp.n_max > 0) {
             max_draft = std::min(max_draft, dp.n_max);
         }
@@ -2709,11 +2751,16 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             return;
         }
 
+        const int32_t eff_branches = effective_branches();
+        if (eff_branches < 2) {
+            return;
+        }
+
         // banks sit above target verify rows [0..n_batch_tgt-1] and below sink row
-        const int32_t scratch_bank[2][3] = {
-            { n_batch_tgt + 0, n_batch_tgt + 1, n_batch_tgt + 2 },
-            { n_batch_tgt + 3, n_batch_tgt + 4, n_batch_tgt + 5 },
-        };
+        std::vector<int32_t> scratch_rows((size_t) 2 * (size_t) eff_branches);
+        for (int32_t k = 0; k < 2 * eff_branches; ++k) {
+            scratch_rows[(size_t) k] = n_batch_tgt + k;
+        }
 
         const uint64_t dev_gen = llama_get_h_nextn_dev_gen(ctx_tgt);
         int32_t root_h_row = -1;
@@ -2728,13 +2775,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 pending_h_valid[0] = true;
             }
             // bank[1][0] avoids aliasing step 0 output bank[0][0]
-            if (!llama_set_embeddings_nextn_rows(ctx_tgt, scratch_bank[1][0], 1, pending_h[0].data())) {
+            if (!llama_set_embeddings_nextn_rows(ctx_tgt, scratch_rows[eff_branches], 1, pending_h[0].data())) {
                 return;
             }
-            root_h_row = scratch_bank[1][0];
+            root_h_row = scratch_rows[eff_branches];
         }
 
-        const int32_t eff_branches = effective_branches();
         const float req_temp = (std::isfinite(dp.temp) && dp.temp >= 0.0f) ? dp.temp : 1.0f;
         const common_speculative_tree_ev_params ev_params = {
             /* .enabled  = */ tree_t22c_enabled(),
@@ -2750,7 +2796,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                 // shared-KV MTP evaluates all draft steps at pos0 (target verify uses pos0 + depth)
                 const int32_t idx = batch.add(tree->nodes[u].tok, dp.pos0, 0, true);
                 batch.set_embd_state_row(idx, in_h_rows[u]);
-                batch.set_embd_state_out_row(idx, scratch_bank[step % 2][j]);
+                batch.set_embd_state_out_row(idx, scratch_rows[(size_t) (step & 1) * (size_t) eff_branches + j]);
             }
             const int32_t rc = llama_process(ctx_dft, LLAMA_PROCESS_TYPE_DECODE, batch.get());
             if (rc != 0) {
@@ -2787,11 +2833,12 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
             };
             common_speculative_build_tree_probabilistic(
                     dp.id_last, max_draft, params.n_min, eff_branches,
-                    eval_q_fn, tree_rngs[0], *tree, &in_h_rows, root_h_row, scratch_bank, &ev_params);
+                    eval_q_fn, tree_rngs[0], *tree, &in_h_rows, root_h_row,
+                    scratch_rows.data(), eff_branches, &ev_params);
             return;
         }
 
-        const int32_t kmax = (tree_strategy == COMMON_SPECULATIVE_TREE_BEST_FIRST) ? 3 : 2;
+        const int32_t kmax = (tree_strategy == COMMON_SPECULATIVE_TREE_BEST_FIRST) ? eff_branches : 2;
         constexpr float T_floor = 0.45f;
         const float temp_eff = std::max(T_floor, req_temp);
         common_speculative_tree_eval_fn eval_fn = [&](
@@ -2811,7 +2858,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         common_speculative_build_tree(
                 tree_strategy, dp.id_last, max_draft, params.n_min, eff_branches,
                 tree_p_min, tree_fork_p0_max, tree_fork_p1_min, tree_branch_p_min, tree_linear_p_min,
-                eval_fn, *tree, &in_h_rows, root_h_row, scratch_bank, &ev_params);
+                eval_fn, *tree, &in_h_rows, root_h_row, scratch_rows.data(), eff_branches, &ev_params);
     }
 
     void draft(common_speculative_draft_params_vec & dparams) override {
@@ -3915,7 +3962,7 @@ common_params common_base_params_to_speculative(const common_params & params) {
             (params.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ROOT ||
              params.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ANY)
             ? std::min(params.speculative.tree_max_branches, 2)
-            : std::min(params.speculative.tree_max_branches, 3);
+            : std::min(params.speculative.tree_max_branches, 6);
         result.n_outputs_max         = std::max(result.n_outputs_max, max_frontier);
         result.n_outputs_max_per_seq = std::max(result.n_outputs_max_per_seq, max_frontier);
     }
@@ -4545,6 +4592,18 @@ static std::vector<tree_wor_draw> tree_sample_wor(
     return drawn;
 }
 
+static int32_t tree_bank_row(
+        const int32_t * scratch_rows,
+        int32_t scratch_stride,
+        int32_t eff_branches,
+        int32_t step,
+        size_t slot) {
+    if (scratch_rows != nullptr && scratch_stride >= eff_branches) {
+        return scratch_rows[(size_t) (step & 1) * (size_t) scratch_stride + slot];
+    }
+    return (step & 1) * eff_branches + (int32_t) slot;
+}
+
 bool common_speculative_build_tree(
         enum common_speculative_tree_strategy strategy,
         llama_token root_tok,
@@ -4560,13 +4619,12 @@ bool common_speculative_build_tree(
         common_speculative_tree & out_tree,
         std::vector<int32_t> * out_in_h_rows,
         int32_t root_h_row,
-        const int32_t (*scratch_bank)[3],
+        const int32_t * scratch_rows,
+        int32_t scratch_stride,
         const common_speculative_tree_ev_params * ev_params) {
-    const int32_t default_bank[2][3] = {
-        { 0, 1, 2 },
-        { 3, 4, 5 },
+    auto bank_row = [&](int32_t step, size_t slot) -> int32_t {
+        return tree_bank_row(scratch_rows, scratch_stride, eff_branches, step, slot);
     };
-    const int32_t (*bank)[3] = scratch_bank != nullptr ? scratch_bank : default_bank;
 
     std::vector<int32_t> local_in_h_rows;
     std::vector<int32_t> & node_in_h_row = out_in_h_rows != nullptr ? *out_in_h_rows : local_in_h_rows;
@@ -4623,8 +4681,8 @@ bool common_speculative_build_tree(
                 t0[0].p < tree_fork_p0_max && t0[1].p >= tree_fork_p1_min);
         std::vector<int32_t> frontier;
         if (do_fork) {
-            const int32_t c0 = add_node(t0[0].tok, 0, 1, t0[0].p, t0[0].p, 0, bank[0][0]);
-            const int32_t c1 = add_node(t0[1].tok, 0, 1, t0[1].p, t0[1].p, 1, bank[0][0]);
+            const int32_t c0 = add_node(t0[0].tok, 0, 1, t0[0].p, t0[0].p, 0, bank_row(0, 0));
+            const int32_t c1 = add_node(t0[1].tok, 0, 1, t0[1].p, t0[1].p, 1, bank_row(0, 0));
             tree_add_seq_to_ancestors(nodes, 0, 1);
             frontier = { c0, c1 };
         } else {
@@ -4632,7 +4690,7 @@ bool common_speculative_build_tree(
                 clear_tree();
                 return false;
             }
-            const int32_t c0 = add_node(t0[0].tok, 0, 1, t0[0].p, t0[0].p, 0, bank[0][0]);
+            const int32_t c0 = add_node(t0[0].tok, 0, 1, t0[0].p, t0[0].p, 0, bank_row(0, 0));
             frontier = { c0 };
         }
         for (int32_t step = 1; (int32_t) nodes.size() - 1 < max_draft && !frontier.empty(); ++step) {
@@ -4651,7 +4709,7 @@ bool common_speculative_build_tree(
                 if (!tj.empty() && tj[0].p >= p_min_b) {
                     const int32_t seq = nodes[u].primary_seq;
                     const int32_t c = add_node(tj[0].tok, u, nodes[u].depth + 1,
-                            tj[0].p, nodes[u].cum_p * tj[0].p, seq, bank[step % 2][j]);
+                            tj[0].p, nodes[u].cum_p * tj[0].p, seq, bank_row(step, j));
                     next_frontier.push_back(c);
                 }
             }
@@ -4674,14 +4732,14 @@ bool common_speculative_build_tree(
                 if (tu.size() >= 2 && rem >= 2 && tu[0].p < tree_fork_p0_max && tu[1].p >= tree_fork_p1_min) {
                     forked = true;
                     const int32_t c0 = add_node(tu[0].tok, u, nodes[u].depth + 1,
-                            tu[0].p, nodes[u].cum_p * tu[0].p, 0, bank[step % 2][0]);
+                            tu[0].p, nodes[u].cum_p * tu[0].p, 0, bank_row(step, 0));
                     const int32_t c1 = add_node(tu[1].tok, u, nodes[u].depth + 1,
-                            tu[1].p, nodes[u].cum_p * tu[1].p, 1, bank[step % 2][0]);
+                            tu[1].p, nodes[u].cum_p * tu[1].p, 1, bank_row(step, 0));
                     tree_add_seq_to_ancestors(nodes, u, 1);
                     next_frontier = { c0, c1 };
                 } else if (!tu.empty() && rem >= 1 && tu[0].p >= tree_linear_p_min) {
                     const int32_t c0 = add_node(tu[0].tok, u, nodes[u].depth + 1,
-                            tu[0].p, nodes[u].cum_p * tu[0].p, 0, bank[step % 2][0]);
+                            tu[0].p, nodes[u].cum_p * tu[0].p, 0, bank_row(step, 0));
                     next_frontier = { c0 };
                 }
             } else {
@@ -4694,7 +4752,7 @@ bool common_speculative_build_tree(
                     if (!tu.empty() && tu[0].p >= tree_branch_p_min) {
                         const int32_t seq = nodes[u].primary_seq;
                         const int32_t c = add_node(tu[0].tok, u, nodes[u].depth + 1,
-                                tu[0].p, nodes[u].cum_p * tu[0].p, seq, bank[step % 2][j]);
+                                tu[0].p, nodes[u].cum_p * tu[0].p, seq, bank_row(step, j));
                         next_frontier.push_back(c);
                     }
                 }
@@ -4744,7 +4802,8 @@ bool common_speculative_build_tree(
                 if (sub_c && drafted == 5) {
                     const float ev_tail_2 = ev_step_1 + (n_sel == 1 && rem_slots >= 2
                             ? node_cal_p(ranked_f[0]) * r_step_est * r_cont : 0.0f);
-                    const float cliff_dt = b70_t_tgt_n(8, ctx) - b70_t_tgt_n(6, ctx);
+                    const int32_t target_v_pre = (n_sel == 1) ? 8 : std::max<int32_t>(8, 6 + (int32_t) n_sel);
+                    const float cliff_dt = b70_t_tgt_n(target_v_pre, ctx) - b70_t_tgt_n(6, ctx);
                     if (ev_tail_2 < tps * (step_dft_cost + cliff_dt)) {
                         break;
                     }
@@ -4762,10 +4821,7 @@ bool common_speculative_build_tree(
                     const float ev_cont        = ev_step_1 * cont_mult;
                     const float exp_nodes_cont = (float) n_est_1 * cont_mult;
                     const float est_steps_cont = 1.0f + (h_rem >= 2 ? 0.65f : 0.0f);
-                    const float step_v_dt      = (drafted >= 6)
-                            ? (b70_t_tgt_n(8, ctx) - b70_t_tgt_n(7, ctx))
-                            : b70_slope_1_6(ctx);
-                    const float dt_cost = step_dft_cost * est_steps_cont + step_v_dt * exp_nodes_cont;
+                    const float dt_cost        = step_dft_cost * est_steps_cont + b70_v_dt_cont(drafted, exp_nodes_cont, ctx);
                     if (ev_cont < tps * dt_cost * 0.85f) {
                         break;
                     }
@@ -4780,10 +4836,10 @@ bool common_speculative_build_tree(
             std::vector<cand_add> cands;
             for (size_t j = 0; j < frontier.size(); ++j) {
                 const int32_t u = frontier[j];
-                const int32_t out_row = bank[step % 2][j];
+                const int32_t out_row = bank_row(step, j);
                 const auto & tu = node_top[u];
                 const int32_t kmax_u = (!tu.empty() && tu[0].p < tree_fork_p0_max)
-                    ? std::min<int32_t>(3, (int32_t) tu.size())
+                    ? std::min<int32_t>(eff_branches, (int32_t) tu.size())
                     : std::min<int32_t>(1, (int32_t) tu.size());
                 for (int32_t k = 0; k < kmax_u; ++k) {
                     const float cp = nodes[u].cum_p * tu[k].p;
@@ -4848,18 +4904,21 @@ bool common_speculative_build_tree(
 
             if (sub_b && !cliff_post_capped) {
                 const float smooth_dt = b70_slope_1_6(ctx);
-                const float post_dt   = b70_t_tgt_n(8, ctx) - b70_t_tgt_n(7, ctx);
                 std::vector<cand_add> kept;
                 kept.reserve(feasible.size());
                 for (const auto & c : feasible) {
                     const float p_cal = c.cum_p * b70_depth_discount(nodes[c.parent_idx].depth + 1, is_greedy);
                     const int32_t n_cur_v = 1 + drafted + (int32_t) kept.size();
                     // keep post-cliff block when Sub-C already approved crossing the cliff
-                    if (sub_c && n_cur_v >= 6) {
+                    if (sub_c && drafted <= 5 && n_cur_v >= 6) {
                         kept.push_back(c);
                         continue;
                     }
-                    const float marg_v_dt = (n_cur_v >= 7) ? post_dt : smooth_dt;
+                    const float marg_v_dt = (n_cur_v >= 7)
+                        ? ((n_cur_v <= 8)
+                            ? (b70_t_tgt_n(8, ctx) - b70_t_tgt_n(7, ctx))
+                            : (b70_t_tgt_n(n_cur_v, ctx) - b70_t_tgt_n(n_cur_v - 1, ctx)))
+                        : smooth_dt;
                     if (p_cal >= tps * marg_v_dt * 0.90f) {
                         kept.push_back(c);
                     }
@@ -4921,13 +4980,12 @@ bool common_speculative_build_tree_probabilistic(
         common_speculative_tree & out_tree,
         std::vector<int32_t> * out_in_h_rows,
         int32_t root_h_row,
-        const int32_t (*scratch_bank)[3],
+        const int32_t * scratch_rows,
+        int32_t scratch_stride,
         const common_speculative_tree_ev_params * ev_params) {
-    const int32_t default_bank[2][3] = {
-        { 0, 1, 2 },
-        { 3, 4, 5 },
+    auto bank_row = [&](int32_t step, size_t slot) -> int32_t {
+        return tree_bank_row(scratch_rows, scratch_stride, eff_branches, step, slot);
     };
-    const int32_t (*bank)[3] = scratch_bank != nullptr ? scratch_bank : default_bank;
 
     std::vector<int32_t> local_in_h_rows;
     std::vector<int32_t> & node_in_h_row = out_in_h_rows != nullptr ? *out_in_h_rows : local_in_h_rows;
@@ -4950,78 +5008,324 @@ bool common_speculative_build_tree_probabilistic(
 
     tree_push_node(out_tree, node_in_h_row, root_tok, -1, 0, 1.0f, 1.0f, 0, root_h_row);
 
-    std::vector<std::vector<llama_token_data>> step_q;
-    if (!eval_q_fn({ 0 }, 0, step_q) || step_q.empty() || step_q[0].empty()) {
-        clear_tree();
-        return false;
-    }
-    out_tree.n_dft_steps++;
-    out_tree.node_q[0] = std::move(step_q[0]);
+    const bool t22c_active = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 4096);
+    const bool sub_c       = t22c_active && (max_draft > 5);
+    const bool sub_b       = t22c_active;
+    const float ctx        = t22c_active ? (float) ev_params->ctx_pos : 0.0f;
+    const float tps        = t22c_active ? b70_tps_est(ctx, false) : 0.0f;
 
-    const auto drawn = tree_sample_wor(out_tree.node_q[0], std::min<int32_t>(eff_branches, 3), rng);
-    if (drawn.empty()) {
-        clear_tree();
-        return false;
-    }
+    std::vector<float> reach_p = { 1.0f };
+    reach_p.reserve((size_t) max_draft + 1);
 
-    // t21_64_ev_tok50 shape rule based on first drawn token probability q0(x1)
-    const float q0_x1 = drawn[0].orig_p;
-    int32_t k_root = 1;
-    int32_t d_main = max_draft;
-    if (eff_branches >= 3 && q0_x1 < 0.30f && drawn.size() >= 3 && max_draft >= 3) {
-        k_root = 3;
-        d_main = max_draft - 2;
-    } else if (eff_branches >= 2 && q0_x1 < 0.55f && drawn.size() >= 2 && max_draft >= 2) {
-        k_root = 2;
-        d_main = max_draft - 1;
-    }
+    auto base_a1 = [](float q_max) -> float {
+        return std::clamp(0.60f + 0.35f * q_max, 0.55f, 0.96f);
+    };
+    auto drift_wor = [](int32_t d) -> float {
+        return std::max(0.58f, 1.0f - 0.045f * (float) std::max<int32_t>(0, d - 1));
+    };
+    auto marg_v_for_cur = [&](int32_t n_cur_v) -> float {
+        if (n_cur_v <= 6) {
+            return b70_slope_1_6(ctx);
+        }
+        if (n_cur_v == 7) {
+            return b70_t_tgt_n(8, ctx) - b70_t_tgt_n(7, ctx);
+        }
+        return b70_t_tgt_n(n_cur_v + 1, ctx) - b70_t_tgt_n(n_cur_v, ctx);
+    };
+    auto orig_p_of = [](const std::vector<llama_token_data> & q, llama_token tok) -> float {
+        for (const auto & td : q) {
+            if (td.id == tok && std::isfinite(td.p) && td.p > 0.0f) {
+                return td.p;
+            }
+        }
+        return 0.0f;
+    };
 
-    const int32_t c0 = tree_push_node(
-            out_tree, node_in_h_row, drawn[0].tok, 0, 1, drawn[0].cond_p, drawn[0].cond_p, 0, bank[0][0]);
-    for (int32_t b = 1; b < k_root; ++b) {
-        tree_push_node(
-                out_tree, node_in_h_row, drawn[b].tok, 0, 1, drawn[b].cond_p, drawn[b].cond_p, b, bank[0][0]);
-        tree_add_seq_to_ancestors(nodes, 0, b);
-    }
+    int32_t n_leaves = 1;
+    std::vector<int32_t> frontier = { 0 };
+    for (int32_t step = 0; (int32_t) nodes.size() - 1 < max_draft && !frontier.empty(); ++step) {
+        const int32_t drafted   = (int32_t) nodes.size() - 1;
+        const int32_t rem_slots = max_draft - drafted;
 
-    int32_t cur_main = c0;
-    // depends only on ancestor depth so sibling/leaf sampling remains lossless
-    double cum_accept_est = 0.78;
-    for (int32_t step = 1; step < d_main && (int32_t) nodes.size() - 1 < max_draft; ++step) {
-        if (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 4096 &&
-                (int32_t) nodes.size() - 1 == 5 && max_draft > 5) {
-            const float ctx       = (float) ev_params->ctx_pos;
-            const float tps       = b70_tps_est(ctx, false);
-            const int32_t rem_steps = std::min<int32_t>(2, d_main - step);
-            const float ev_tail   = (float) (cum_accept_est * 0.72 * (rem_steps > 1 ? 1.68 : 1.0));
-            const float hurdle    = tps * (b70_t_dft(1, ctx) + (b70_t_tgt_n(8, ctx) - b70_t_tgt_n(6, ctx)));
-            if (ev_tail < hurdle) {
+        std::vector<int32_t> eval_nodes = frontier;
+        std::stable_sort(eval_nodes.begin(), eval_nodes.end(), [&](int32_t a, int32_t b) {
+            return reach_p[a] > reach_p[b];
+        });
+
+        if (step >= 1 && t22c_active) {
+            std::vector<int32_t> kept_nodes;
+            kept_nodes.reserve(eval_nodes.size());
+            for (const int32_t u : eval_nodes) {
+                const int32_t n_cur_v    = 1 + drafted + (int32_t) kept_nodes.size();
+                const float   marg_v     = marg_v_for_cur(n_cur_v);
+                const float   est_tok_ev = reach_p[u] * 0.85f * drift_wor(nodes[u].depth + 1);
+                if (est_tok_ev >= tps * marg_v * 0.85f) {
+                    kept_nodes.push_back(u);
+                }
+            }
+            eval_nodes = std::move(kept_nodes);
+            if (eval_nodes.empty()) {
                 break;
             }
         }
 
-        step_q.clear();
-        if (!eval_q_fn({ cur_main }, step, step_q) || step_q.empty()) {
+        if ((int32_t) eval_nodes.size() > rem_slots) {
+            eval_nodes.resize((size_t) rem_slots);
+        }
+
+        if (step >= 1 && t22c_active) {
+            const size_t n_sel         = eval_nodes.size();
+            const float  dft_step_cost = b70_t_dft((int32_t) n_sel, ctx);
+            float ev_step_1 = 0.0f;
+            for (size_t k = 0; k < n_sel; ++k) {
+                const int32_t u = eval_nodes[k];
+                ev_step_1 += reach_p[u] * 0.85f * drift_wor(nodes[u].depth + 1);
+            }
+
+            if (sub_c && drafted == 5) {
+                const int32_t h_tail = (n_sel == 1) ? std::min<int32_t>(rem_slots, 4) : 1;
+                float ev_tail = ev_step_1;
+                if (n_sel == 1 && h_tail > 1) {
+                    const int32_t u0 = eval_nodes[0];
+                    const int32_t d0 = nodes[u0].depth + 1;
+                    float r_acc = reach_p[u0] * 0.85f * 0.72f;
+                    for (int32_t k = 1; k < h_tail; ++k) {
+                        ev_tail += r_acc * drift_wor(d0 + k);
+                        r_acc *= 0.72f;
+                    }
+                }
+                const int32_t target_v      = (n_sel == 1) ? (6 + h_tail) : (6 + (int32_t) n_sel);
+                const int32_t est_dft_steps = (n_sel == 1) ? std::min<int32_t>(rem_slots, 2) : 1;
+                const float   cliff_dt      = b70_t_tgt_n(target_v, ctx) - b70_t_tgt_n(6, ctx);
+                if (ev_tail < tps * ((float) est_dft_steps * dft_step_cost + cliff_dt)) {
+                    break;
+                }
+            }
+
+            if (sub_b) {
+                const int32_t n_est_1 = (int32_t) n_sel;
+                const int32_t h_rem   = std::max<int32_t>(1, std::min<int32_t>(3, (rem_slots + n_est_1 - 1) / n_est_1));
+                float cont_mult = 0.0f;
+                float r_pow     = 1.0f;
+                for (int32_t k = 0; k < h_rem; ++k) {
+                    cont_mult += r_pow;
+                    r_pow *= 0.68f;
+                }
+                const float ev_cont        = ev_step_1 * cont_mult;
+                const float exp_nodes_cont = (float) n_est_1 * cont_mult;
+                const float est_steps_cont = 1.0f + (h_rem >= 2 ? 0.65f : 0.0f);
+                const float dt_cost        = dft_step_cost * est_steps_cont + b70_v_dt_cont(drafted, exp_nodes_cont, ctx);
+                if (ev_cont < tps * dt_cost * 0.85f) {
+                    break;
+                }
+            }
+        }
+
+        std::vector<std::vector<llama_token_data>> step_q;
+        if (!eval_q_fn(eval_nodes, step, step_q) || step_q.size() < eval_nodes.size()) {
             clear_tree();
             return false;
         }
         out_tree.n_dft_steps++;
-        if (step_q[0].empty()) {
+
+        struct node_plan {
+            int32_t u       = -1;
+            size_t  j       = 0;
+            float   q_max   = 0.0f;
+            float   ev_prim = 0.0f;
+        };
+        std::vector<node_plan> plans;
+        plans.reserve(eval_nodes.size());
+        for (size_t j = 0; j < eval_nodes.size(); ++j) {
+            if (step_q[j].empty()) {
+                continue;
+            }
+            float q_max = 0.0f;
+            for (const auto & td : step_q[j]) {
+                if (std::isfinite(td.p) && td.p > q_max) {
+                    q_max = td.p;
+                }
+            }
+            if (q_max <= 0.0f) {
+                continue;
+            }
+            const int32_t u = eval_nodes[j];
+            const float ev_prim = reach_p[u] * base_a1(q_max) * drift_wor(nodes[u].depth + 1);
+            plans.push_back({ u, j, q_max, ev_prim });
+        }
+        if (plans.empty()) {
             break;
         }
+        std::stable_sort(plans.begin(), plans.end(), [](const node_plan & a, const node_plan & b) {
+            return a.ev_prim > b.ev_prim;
+        });
 
-        const auto next_draw = tree_sample_wor(step_q[0], 1, rng);
-        if (next_draw.empty()) {
+        // all binary acceptance gates G_j run strictly before tree_sample_wor to preserve WoR invariance
+        if (step >= 1 && sub_b) {
+            std::vector<node_plan> kept_plans;
+            kept_plans.reserve(plans.size());
+            for (const auto & pl : plans) {
+                const int32_t n_cur_v = 1 + drafted + (int32_t) kept_plans.size();
+                if (sub_c && drafted <= 5 && n_cur_v >= 6) {
+                    kept_plans.push_back(pl);
+                    continue;
+                }
+                const float marg_v = marg_v_for_cur(n_cur_v);
+                if (pl.ev_prim >= tps * marg_v * 0.90f) {
+                    kept_plans.push_back(pl);
+                }
+            }
+            plans = std::move(kept_plans);
+            if (plans.empty()) {
+                break;
+            }
+        }
+
+        if ((int32_t) plans.size() > rem_slots) {
+            plans.resize((size_t) rem_slots);
+        }
+
+        bool cliff_post_capped = false;
+        if (sub_c && drafted <= 5 && drafted + (int32_t) plans.size() >= 6) {
+            const int32_t pre_cliff_cnt = 5 - drafted;
+            float ev_post = 0.0f;
+            for (size_t i = (size_t) pre_cliff_cnt; i < plans.size(); ++i) {
+                ev_post += plans[i].ev_prim;
+            }
+            const int32_t target_v        = 1 + drafted + (int32_t) plans.size();
+            const float   actual_cliff_dt = b70_t_tgt_n(target_v, ctx) - b70_t_tgt_n(6, ctx);
+            if (ev_post < tps * actual_cliff_dt) {
+                plans.resize((size_t) pre_cliff_cnt);
+                cliff_post_capped = true;
+                if (plans.empty()) {
+                    break;
+                }
+            }
+        }
+
+        struct primary_rec {
+            int32_t u       = -1;
+            int32_t c0      = -1;
+            int32_t out_row = -1;
+            float   q_max   = 0.0f;
+        };
+        std::vector<primary_rec> prim_recs;
+        prim_recs.reserve(plans.size());
+        std::vector<int32_t> next_frontier;
+        next_frontier.reserve(plans.size() + (size_t) eff_branches);
+
+        for (const auto & pl : plans) {
+            if ((int32_t) nodes.size() - 1 >= max_draft) {
+                break;
+            }
+            auto & q_u = step_q[pl.j];
+            const auto d0 = tree_sample_wor(q_u, 1, rng);
+            if (d0.empty()) {
+                continue;
+            }
+            const int32_t u       = pl.u;
+            const int32_t out_row = bank_row(step, pl.j);
+            const int32_t c0      = tree_push_node(
+                    out_tree, node_in_h_row,
+                    d0[0].tok, u, nodes[u].depth + 1,
+                    d0[0].cond_p, nodes[u].cum_p * d0[0].cond_p,
+                    nodes[u].primary_seq, out_row);
+            reach_p.push_back(pl.ev_prim);
+            out_tree.node_q[u] = std::move(q_u);
+            next_frontier.push_back(c0);
+            prim_recs.push_back({ u, c0, out_row, pl.q_max });
+        }
+
+        if (!cliff_post_capped && !(step > 0 && max_draft < 10)) {
+            for (const auto & rec : prim_recs) {
+                if (n_leaves >= eff_branches || (int32_t) nodes.size() - 1 >= max_draft) {
+                    break;
+                }
+                const int32_t u       = rec.u;
+                const auto &  q_u     = out_tree.node_q[u];
+                const int32_t child_d = nodes[u].depth + 1;
+                const float   a1_u    = base_a1(rec.q_max) * drift_wor(child_d);
+
+                std::vector<llama_token> drawn_toks = { nodes[rec.c0].tok };
+                float m_rem = std::max(0.0f, 1.0f - orig_p_of(q_u, nodes[rec.c0].tok));
+
+                for (int32_t j_sib = 1;
+                        n_leaves < eff_branches && (int32_t) nodes.size() - 1 < max_draft && m_rem > 1e-4f;
+                        ++j_sib) {
+                    const float rem_gate = (max_draft < 9)
+                        ? 0.45f
+                        : (j_sib == 1 ? 0.32f : std::max(0.14f, 0.26f - 0.03f * (float) (j_sib - 2)));
+                    if (m_rem <= rem_gate) {
+                        break;
+                    }
+
+                    const float ev_sib = reach_p[u] * (1.0f - a1_u)
+                        * std::clamp(0.25f + 0.55f * m_rem, 0.15f, 0.72f)
+                        * drift_wor(child_d);
+
+                    if (t22c_active) {
+                        const int32_t drafted_now = (int32_t) nodes.size() - 1;
+                        const int32_t next_v      = 1 + drafted_now + 1;
+                        if (sub_c && next_v == 7) {
+                            const float cliff_dt = b70_t_tgt_n(7, ctx) - b70_t_tgt_n(6, ctx);
+                            if (ev_sib < tps * cliff_dt) {
+                                break;
+                            }
+                        }
+                        if (sub_b) {
+                            const float sib_marg_dt = (next_v >= 8)
+                                ? (b70_t_tgt_n(next_v, ctx) - b70_t_tgt_n(next_v - 1, ctx))
+                                : b70_slope_1_6(ctx);
+                            if (ev_sib < tps * sib_marg_dt * 1.15f) {
+                                break;
+                            }
+                        }
+                    }
+
+                    std::vector<llama_token_data> q_cond;
+                    q_cond.reserve(q_u.size());
+                    for (const auto & td : q_u) {
+                        const bool already = std::find(drawn_toks.begin(), drawn_toks.end(), td.id) != drawn_toks.end();
+                        if (!already && std::isfinite(td.p) && td.p > 0.0f) {
+                            q_cond.push_back(td);
+                        }
+                    }
+                    if (q_cond.empty()) {
+                        break;
+                    }
+
+                    const auto ds = tree_sample_wor(q_cond, 1, rng);
+                    if (ds.empty()) {
+                        break;
+                    }
+
+                    const int32_t seq_id = n_leaves++;
+                    const int32_t cs = tree_push_node(
+                            out_tree, node_in_h_row,
+                            ds[0].tok, u, child_d,
+                            ds[0].cond_p, nodes[u].cum_p * ds[0].cond_p,
+                            seq_id, rec.out_row);
+                    tree_add_seq_to_ancestors(nodes, u, seq_id);
+                    reach_p.push_back(ev_sib);
+                    next_frontier.push_back(cs);
+
+                    drawn_toks.push_back(ds[0].tok);
+                    m_rem = std::max(0.0f, m_rem - orig_p_of(q_u, ds[0].tok));
+                }
+            }
+        }
+
+        if ((int32_t) next_frontier.size() > eff_branches) {
+            std::stable_sort(next_frontier.begin(), next_frontier.end(), [&](int32_t a, int32_t b) {
+                return reach_p[a] > reach_p[b];
+            });
+            next_frontier.resize((size_t) eff_branches);
+        }
+        frontier = std::move(next_frontier);
+
+        if (cliff_post_capped) {
             break;
         }
-        out_tree.node_q[cur_main] = std::move(step_q[0]);
-
-        cur_main = tree_push_node(
-                out_tree, node_in_h_row,
-                next_draw[0].tok, cur_main, nodes[cur_main].depth + 1,
-                next_draw[0].cond_p, nodes[cur_main].cum_p * next_draw[0].cond_p,
-                0, bank[step % 2][0]);
-        cum_accept_est *= 0.78;
     }
 
     if (nodes.size() <= 1 || (int32_t) nodes.size() - 1 < n_min) {

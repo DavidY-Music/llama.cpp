@@ -1270,6 +1270,7 @@ bool common_check_tree_mtp_vram_headroom(
         params_tree.n_seq_max_override = 0;
         params_tree.kv_unified = true;
         params_tree.swa_full = params_base.swa_full;
+        params_tree.speculative.tree_max_branches = req_branches;
 
         llama_model_params mparams_tree = mparams_lin;
         mparams_tree.tensor_split = params_tree.tensor_split;

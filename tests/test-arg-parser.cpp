@@ -335,14 +335,14 @@ static void test(void) {
             assert(tree_params.speculative.tree_strategy == tc.expected);
         }
 
-        for (int b = 1; b <= 3; ++b) {
+        for (int b = 1; b <= 6; ++b) {
             common_params tree_params;
             argv = {"binary_name", "--spec-tree-branches", std::to_string(b)};
             assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
             assert(tree_params.speculative.tree_max_branches == b);
         }
 
-        for (int v = 2; v <= 8; ++v) {
+        for (int v = 2; v <= 16; ++v) {
             common_params tree_params;
             argv = {"binary_name", "--spec-tree-verify-max", std::to_string(v)};
             assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
@@ -405,11 +405,11 @@ static void test(void) {
             {"--spec-tree-strategy",   "tree4"},
             {"--spec-tree-strategy",   ""},
             {"--spec-tree-branches",   "0"},
-            {"--spec-tree-branches",   "4"},
+            {"--spec-tree-branches",   "7"},
             {"--spec-tree-branches",   "-1"},
             {"--spec-tree-branches",   "abc"},
             {"--spec-tree-verify-max", "1"},
-            {"--spec-tree-verify-max", "9"},
+            {"--spec-tree-verify-max", "17"},
             {"--spec-tree-verify-max", "abc"},
             {"--spec-tree-p-min",      "-0.1"},
             {"--spec-tree-p-min",      "1.1"},
@@ -455,9 +455,9 @@ static void test(void) {
             };
             check_throws("--spec-tree-strategy", "unknown");
             check_throws("--spec-tree-branches", "0");
-            check_throws("--spec-tree-branches", "4");
+            check_throws("--spec-tree-branches", "7");
             check_throws("--spec-tree-verify-max", "1");
-            check_throws("--spec-tree-verify-max", "9");
+            check_throws("--spec-tree-verify-max", "17");
             check_throws("--spec-tree-p-min", "-0.1");
             check_throws("--spec-tree-p-min", "1.1");
             check_throws("--spec-tree-p-min", "nan");
@@ -628,8 +628,8 @@ static void test(void) {
         // invalid env var values fail parsing
         const std::pair<const char *, const char *> bad_tree_envs[] = {
             {"LLAMA_ARG_SPEC_TREE_STRATEGY",   "bogus"},
-            {"LLAMA_ARG_SPEC_TREE_BRANCHES",   "4"},
-            {"LLAMA_ARG_SPEC_TREE_VERIFY_MAX", "9"},
+            {"LLAMA_ARG_SPEC_TREE_BRANCHES",   "7"},
+            {"LLAMA_ARG_SPEC_TREE_VERIFY_MAX", "17"},
             {"LLAMA_ARG_SPEC_TREE_P_MIN",      "1.5"},
         };
         for (const auto & tc : bad_tree_envs) {

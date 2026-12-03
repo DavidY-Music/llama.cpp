@@ -477,7 +477,7 @@ private:
     };
     using ggml_backend_sched_plan_ptr = std::unique_ptr<ggml_backend_sched_plan, ggml_backend_sched_plan_deleter>;
 
-    static constexpr uint32_t LLAMA_DECODE_CACHE_MAX_TOKENS = 8;
+    static constexpr uint32_t LLAMA_DECODE_CACHE_MAX_TOKENS = 16;
 
     struct decode_graph_entry {
         llm_graph_result_ptr        res;
