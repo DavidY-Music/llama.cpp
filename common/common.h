@@ -1146,6 +1146,8 @@ struct common_batch {
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
         int32_t      state_out_row = -1; // see set_embd_state_out_row(), -1 if none
+        uint16_t     tree_anc_mask = 0; // see set_tree_anc_mask()
+        bool         has_tree_anc_mask = false;
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1189,6 +1191,9 @@ struct common_batch {
 
     // write the nextn state of entry idx to row `row` of the h_nextn device buffer of the state destination context, see llama_set_ctx_state_dst()
     bool set_embd_state_out_row(int32_t idx, int32_t row);
+
+    // set tree ancestor bitmask (bit k = 1 if node k is ancestor of idx, including self)
+    bool set_tree_anc_mask(int32_t idx, uint16_t anc_mask);
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions

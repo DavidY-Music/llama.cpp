@@ -2289,6 +2289,15 @@ bool common_batch::set_embd_state_out_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool common_batch::set_tree_anc_mask(int32_t idx, uint16_t anc_mask) {
+    if (idx < 0 || idx >= size() || tokens[idx].has_tree_anc_mask) {
+        return false;
+    }
+    tokens[idx].tree_anc_mask = anc_mask;
+    tokens[idx].has_tree_anc_mask = true;
+    return true;
+}
+
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
@@ -2359,6 +2368,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.state_out_row >= 0 && !llama_batch_ext_set_embd_state_out_row(res, idx, t.state_out_row)) {
             GGML_ABORT("%s: failed to set the state out row of the entry at index %d\n", __func__, i);
+        }
+        if (t.has_tree_anc_mask && !llama_batch_ext_set_tree_anc_mask(res, idx, t.tree_anc_mask)) {
+            GGML_ABORT("%s: failed to set the tree anc mask of the entry at index %d\n", __func__, i);
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);

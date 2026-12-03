@@ -8055,18 +8055,22 @@ static ggml_status ggml_backend_sycl_graph_compute(ggml_backend_t backend, ggml_
                     const bool is_sbr = ggml_is_swa_br(mask);
                     if (is_cbr || is_sbr) {
                         const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
+                        const bool is_tree    = is_cbr ? ggml_get_causal_br_tree(mask, nullptr, nullptr)
+                                                       : ggml_get_swa_br_tree(mask, nullptr, nullptr, nullptr);
                         if (ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask_graph_safe(sycl_ctx->device, fa)) {
-                            mode = (is_sbr ? 2ULL : 1ULL) | (is_uniform ? 4ULL : 0ULL);
+                            mode = (is_sbr ? 2ULL : 1ULL) | (is_uniform ? 4ULL : 0ULL) | (is_tree ? 8ULL : 0ULL);
                             const ggml_tensor * K = fa->src[1];
                             if (is_sbr) {
                                 int64_t n_act = 0, n_swa = 0, ring_head = 0, q_shift = 0;
                                 ggml_get_swa_br_params(mask, &n_act, &n_swa, &ring_head, &q_shift);
-                                eff_k = (uint64_t) (K ? std::min<int64_t>(K->ne[1], n_swa > 0 ? n_swa : K->ne[1]) : n_swa);
+                                const int64_t q_n = fa->src[0] ? fa->src[0]->ne[1] : 1;
+                                const int64_t swa_lim = n_swa > 0 ? (is_tree ? (n_swa + q_n - 1) : n_swa) : (K ? K->ne[1] : 0);
+                                eff_k = (uint64_t) (K ? std::min<int64_t>(K->ne[1], swa_lim) : swa_lim);
                             } else {
                                 eff_k = (uint64_t) (K ? K->ne[1] : 0);
                             }
                         } else {
-                            mode = 3ULL | (is_uniform ? 4ULL : 0ULL);
+                            mode = 3ULL | (is_uniform ? 4ULL : 0ULL) | (is_tree ? 8ULL : 0ULL);
                         }
                     }
                 }

@@ -41,6 +41,10 @@ struct unmaterialized_mask_entry {
     bool         is_causal_br;
     bool         is_swa_br;
     bool         uniform      = false;
+    bool         is_tree      = false;
+    int32_t      n_tree       = 0;
+    uint16_t     anc_mask[16] = {};
+    uint8_t      k_min[16]    = {};
     bool         materialized = false;
     bool         has_br_meta  = false;
 };
@@ -59,7 +63,8 @@ static bool ggml_sycl_fa_onednn_causal_br_enabled() {
 
 static bool is_registered_causal_br(int device, const ggml_tensor * mask, int64_t seq, int64_t q, int64_t & n_kv_used_out) {
     if (device < 0 || device >= GGML_SYCL_MAX_DEVICES || mask == nullptr || mask->data == nullptr ||
-        !ggml_is_causal_br(mask) || ggml_is_swa_br(mask) || ggml_get_causal_br_uniform(mask)) {
+        !ggml_is_causal_br(mask) || ggml_is_swa_br(mask) || ggml_get_causal_br_uniform(mask) ||
+        ggml_get_causal_br_tree(mask, nullptr, nullptr)) {
         return false;
     }
     if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
@@ -77,7 +82,8 @@ static bool is_registered_causal_br(int device, const ggml_tensor * mask, int64_
     std::lock_guard<std::mutex> lock(g_causal_mask_mtx[device]);
     for (const unmaterialized_mask_entry & e : g_causal_masks[device]) {
         if (e.data == mask->data && e.nbytes == nbytes && e.ne0 == seq && e.ne1 == q &&
-            e.n_kv_used == want_n_kv && e.is_causal_br && !e.is_swa_br && !e.uniform && !e.materialized) {
+            e.n_kv_used == want_n_kv && e.is_causal_br && !e.is_swa_br && !e.uniform && !e.is_tree &&
+            !e.materialized) {
             n_kv_used_out = e.n_kv_used;
             return true;
         }
@@ -101,7 +107,18 @@ bool ggml_sycl_fattn_onednn_register_causal_br(int device, const ggml_tensor * t
     if (is_causal_br == is_swa_br) {
         return false;
     }
+    int32_t                  n_tree  = 0;
+    std::array<uint16_t, 16> anc_mask{};
+    std::array<uint8_t, 16>  k_min{};
     const bool uniform = is_causal_br ? ggml_get_causal_br_uniform(tensor) : ggml_get_swa_br_uniform(tensor);
+    const bool is_tree = is_causal_br ? ggml_get_causal_br_tree(tensor, &n_tree, anc_mask.data())
+                                      : ggml_get_swa_br_tree(tensor, &n_tree, anc_mask.data(), k_min.data());
+    if (uniform && is_tree) {
+        return false;
+    }
+    if (is_tree && (n_tree < 2 || n_tree > 16 || tensor->ne[1] != n_tree)) {
+        return false;
+    }
     int64_t n_kv_used = 0;
     int64_t n_swa     = 0;
     int64_t ring_head = 0;
@@ -125,58 +142,122 @@ bool ggml_sycl_fattn_onednn_register_causal_br(int device, const ggml_tensor * t
             q_shift < 0 || q_shift > std::numeric_limits<int32_t>::max()) {
             return false;
         }
+        if (is_tree) {
+            if (n_kv_used < n_tree || q_shift > n_kv_used) {
+                return false;
+            }
+            for (int32_t c = 0; c < n_tree; ++c) {
+                if (k_min[(size_t) c] > 15) {
+                    return false;
+                }
+            }
+        }
     }
     const size_t nbytes = ggml_nbytes(tensor);
     ggml_sycl_fattn_onednn_invalidate_range(device, tensor->data, nbytes);
 
     bool wrote_br_meta = false;
-    if (stream != nullptr && (tensor->ne[1] == 1 || uniform) && nbytes >= 4 * sizeof(int32_t) &&
-        (reinterpret_cast<uintptr_t>(tensor->data) & 3u) == 0u) {
+    if (stream != nullptr && (reinterpret_cast<uintptr_t>(tensor->data) & 3u) == 0u) {
         bool queue_executing = true;
 #ifdef GGML_SYCL_GRAPH
         queue_executing = stream->ext_oneapi_get_state() == sycl_ex::queue_state::executing;
 #endif
         if (queue_executing) {
-            int32_t m0 = 0;
-            int32_t m1 = 0;
-            int32_t m2 = 0;
-            int32_t m3 = 0;
-            bool meta_ok = false;
-            if (is_causal_br) {
-                m0 = (int32_t) n_kv_used;
-                m3 = (int32_t) tensor->ne[0];
-                meta_ok = true;
-            } else {
-                const int64_t k_lo = std::max<int64_t>(0, q_shift - (n_swa - 1));
-                const int64_t k_hi = std::min<int64_t>(n_kv_used, q_shift + 1);
-                if (k_hi > k_lo) {
-                    m0 = (int32_t) (k_hi - k_lo);
-                    m1 = (int32_t) ((ring_head + k_lo) % tensor->ne[0]);
-                    m2 = (int32_t) tensor->ne[0];
-                    m3 = (int32_t) std::min<int64_t>(tensor->ne[0], n_swa);
+            int32_t * meta_ptr = const_cast<int32_t *>(reinterpret_cast<const int32_t *>(tensor->data));
+            if (is_tree && nbytes >= 20 * sizeof(int32_t)) {
+                int32_t m0 = 0;
+                int32_t m1 = 0;
+                int32_t m2 = 0;
+                int32_t m3 = 0;
+                bool meta_ok = false;
+                if (is_causal_br) {
+                    m0 = (int32_t) n_kv_used;
+                    m3 = (int32_t) (n_kv_used - n_tree);
                     meta_ok = true;
+                } else {
+                    const int64_t k_lo   = std::max<int64_t>(0, q_shift - (n_swa - 1));
+                    const int64_t n_hist = n_kv_used - n_tree;
+                    if (n_kv_used > k_lo && n_hist >= k_lo) {
+                        m0 = (int32_t) (n_kv_used - k_lo);
+                        m1 = (int32_t) ((ring_head + k_lo) % tensor->ne[0]);
+                        m2 = (int32_t) tensor->ne[0];
+                        m3 = (int32_t) (n_hist - k_lo);
+                        meta_ok = true;
+                    }
                 }
-            }
-            if (meta_ok) {
-                int32_t * meta_ptr = const_cast<int32_t *>(reinterpret_cast<const int32_t *>(tensor->data));
-                stream->submit([=](sycl::handler & cgh) {
-                    cgh.single_task([=]() {
-                        meta_ptr[0] = m0;
-                        meta_ptr[1] = m1;
-                        meta_ptr[2] = m2;
-                        meta_ptr[3] = m3;
+                if (meta_ok) {
+                    std::array<uint32_t, 16> tw{};
+                    for (int32_t c = 0; c < n_tree; ++c) {
+                        tw[(size_t) c] = (uint32_t) anc_mask[(size_t) c] | ((uint32_t) k_min[(size_t) c] << 16);
+                    }
+                    stream->submit([=](sycl::handler & cgh) {
+                        cgh.single_task([=]() {
+                            meta_ptr[0] = m0;
+                            meta_ptr[1] = m1;
+                            meta_ptr[2] = m2;
+                            meta_ptr[3] = m3;
+                            for (int i = 0; i < 16; ++i) {
+                                meta_ptr[4 + i] = static_cast<int32_t>(tw[(size_t) i]);
+                            }
+                        });
                     });
-                });
-                wrote_br_meta = true;
+                    wrote_br_meta = true;
+                }
+            } else if (!is_tree && (tensor->ne[1] == 1 || uniform) && nbytes >= 4 * sizeof(int32_t)) {
+                int32_t m0 = 0;
+                int32_t m1 = 0;
+                int32_t m2 = 0;
+                int32_t m3 = -1;
+                bool meta_ok = false;
+                if (is_causal_br) {
+                    m0 = (int32_t) n_kv_used;
+                    meta_ok = true;
+                } else {
+                    const int64_t k_lo = std::max<int64_t>(0, q_shift - (n_swa - 1));
+                    const int64_t k_hi = std::min<int64_t>(n_kv_used, q_shift + 1);
+                    if (k_hi > k_lo) {
+                        m0 = (int32_t) (k_hi - k_lo);
+                        m1 = (int32_t) ((ring_head + k_lo) % tensor->ne[0]);
+                        m2 = (int32_t) tensor->ne[0];
+                        meta_ok = true;
+                    }
+                }
+                if (meta_ok) {
+                    stream->submit([=](sycl::handler & cgh) {
+                        cgh.single_task([=]() {
+                            meta_ptr[0] = m0;
+                            meta_ptr[1] = m1;
+                            meta_ptr[2] = m2;
+                            meta_ptr[3] = m3;
+                        });
+                    });
+                    wrote_br_meta = true;
+                }
             }
         }
     }
 
+    unmaterialized_mask_entry entry{};
+    entry.data         = tensor->data;
+    entry.nbytes       = nbytes;
+    entry.ne0          = tensor->ne[0];
+    entry.ne1          = tensor->ne[1];
+    entry.n_kv_used    = n_kv_used;
+    entry.n_swa        = n_swa;
+    entry.ring_head    = ring_head;
+    entry.q_shift      = q_shift;
+    entry.is_causal_br = is_causal_br;
+    entry.is_swa_br    = is_swa_br;
+    entry.uniform      = uniform;
+    entry.is_tree      = is_tree;
+    entry.n_tree       = n_tree;
+    std::copy(anc_mask.begin(), anc_mask.end(), std::begin(entry.anc_mask));
+    std::copy(k_min.begin(), k_min.end(), std::begin(entry.k_min));
+    entry.materialized = false;
+    entry.has_br_meta  = wrote_br_meta;
+
     std::lock_guard<std::mutex> lock(g_causal_mask_mtx[device]);
-    g_causal_masks[device].push_back({
-        tensor->data, nbytes, tensor->ne[0], tensor->ne[1],
-        n_kv_used, n_swa, ring_head, q_shift, is_causal_br, is_swa_br, uniform, false, wrote_br_meta
-    });
+    g_causal_masks[device].push_back(entry);
     return true;
 }
 
@@ -184,9 +265,10 @@ bool ggml_sycl_fattn_onednn_has_br_meta(int device, const ggml_tensor * mask) {
     if (device < 0 || device >= GGML_SYCL_MAX_DEVICES || mask == nullptr || mask->data == nullptr) {
         return false;
     }
+    const size_t nbytes = ggml_nbytes(mask);
     if (mask->type != GGML_TYPE_F16 || mask->ne[2] != 1 || mask->ne[3] != 1 ||
         mask->ne[1] < 1 || mask->ne[0] < 1 || !ggml_is_contiguous(mask) ||
-        mask->nb[0] != sizeof(sycl::half) || ggml_nbytes(mask) < 4 * sizeof(int32_t) ||
+        mask->nb[0] != sizeof(sycl::half) || nbytes < 4 * sizeof(int32_t) ||
         (reinterpret_cast<uintptr_t>(mask->data) & 3u) != 0u) {
         return false;
     }
@@ -195,15 +277,25 @@ bool ggml_sycl_fattn_onednn_has_br_meta(int device, const ggml_tensor * mask) {
     if (is_causal_br == is_swa_br) {
         return false;
     }
+    int32_t    n_tree  = 0;
     const bool uniform = is_causal_br ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
-    if (mask->ne[1] != 1 && !uniform) {
+    const bool is_tree = is_causal_br ? ggml_get_causal_br_tree(mask, &n_tree, nullptr)
+                                      : ggml_get_swa_br_tree(mask, &n_tree, nullptr, nullptr);
+    if (uniform && is_tree) {
         return false;
     }
-    const size_t nbytes = ggml_nbytes(mask);
+    if (is_tree) {
+        if (n_tree < 2 || n_tree > 16 || mask->ne[1] != n_tree || nbytes < 20 * sizeof(int32_t)) {
+            return false;
+        }
+    } else if (mask->ne[1] != 1 && !uniform) {
+        return false;
+    }
     std::lock_guard<std::mutex> lock(g_causal_mask_mtx[device]);
     for (const unmaterialized_mask_entry & e : g_causal_masks[device]) {
         if (e.data == mask->data && e.nbytes == nbytes && e.ne0 == mask->ne[0] && e.ne1 == mask->ne[1] &&
             e.is_causal_br == is_causal_br && e.is_swa_br == is_swa_br && e.uniform == uniform &&
+            e.is_tree == is_tree && (!is_tree || e.n_tree == n_tree) &&
             !e.materialized && e.has_br_meta) {
             return true;
         }
@@ -217,7 +309,7 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
     }
     const bool is_causal_br = ggml_is_causal_br(mask);
     const bool is_swa_br    = ggml_is_swa_br(mask);
-    if (!is_causal_br && !is_swa_br) {
+    if (is_causal_br == is_swa_br) {
         return;
     }
     const int64_t seq = mask->ne[0];
@@ -227,7 +319,19 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
         q <= 0 || seq <= 0) {
         return;
     }
-    bool uniform = is_causal_br ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
+    bool                     uniform = is_causal_br ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
+    int32_t                  n_tree  = 0;
+    std::array<uint16_t, 16> anc_mask{};
+    std::array<uint8_t, 16>  k_min{};
+    bool                     is_tree = is_causal_br
+        ? ggml_get_causal_br_tree(mask, &n_tree, anc_mask.data())
+        : ggml_get_swa_br_tree(mask, &n_tree, anc_mask.data(), k_min.data());
+    if (uniform && is_tree) {
+        return;
+    }
+    if (is_tree && (q != n_tree || q < 2 || q > 16)) {
+        return;
+    }
     if (!is_swa_br && !uniform && seq < q) {
         return;
     }
@@ -256,13 +360,27 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
                                 ring_head = e.ring_head;
                                 q_shift   = e.q_shift;
                                 uniform   = uniform || e.uniform;
+                                if (!is_tree && !uniform && e.is_tree) {
+                                    is_tree = true;
+                                    n_tree  = e.n_tree;
+                                    std::copy(std::begin(e.anc_mask), std::end(e.anc_mask), anc_mask.begin());
+                                    std::copy(std::begin(e.k_min), std::end(e.k_min), k_min.begin());
+                                }
                             }
                             if (n_act <= 0 || n_act > seq || n_swa <= 0 || ring_head < 0 || ring_head >= seq || q_shift < 0) {
+                                return;
+                            }
+                            if (is_tree && (q != n_tree || q < 2 || q > 16 || n_act < q || q_shift > n_act)) {
                                 return;
                             }
                         } else {
                             if (e.is_causal_br) {
                                 uniform = uniform || e.uniform;
+                                if (!is_tree && !uniform && e.is_tree) {
+                                    is_tree = true;
+                                    n_tree  = e.n_tree;
+                                    std::copy(std::begin(e.anc_mask), std::end(e.anc_mask), anc_mask.begin());
+                                }
                             }
                             const int64_t min_n_kv = uniform ? 1 : q;
                             if (n_act <= 0) {
@@ -271,6 +389,12 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
                             if (n_act < min_n_kv || n_act > seq) {
                                 return;
                             }
+                            if (is_tree && (q != n_tree || q < 2 || q > 16)) {
+                                return;
+                            }
+                        }
+                        if (uniform && is_tree) {
+                            return;
                         }
                         e.materialized = true;
                         e.has_br_meta  = false;
@@ -294,6 +418,9 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
         if (n_act <= 0 || n_act > seq || n_swa <= 0 || ring_head < 0 || ring_head >= seq || q_shift < 0) {
             return;
         }
+        if (is_tree && (q != n_tree || q < 2 || q > 16 || n_act < q || q_shift > n_act)) {
+            return;
+        }
     } else {
         if (n_act <= 0) {
             n_act = seq;
@@ -302,8 +429,14 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
         if (n_act < min_n_kv || n_act > seq) {
             return;
         }
+        if (is_tree && (q != n_tree || q < 2 || q > 16)) {
+            return;
+        }
         q_shift = uniform ? (n_act - 1) : (n_act - q);
     }
+
+    const int64_t k_lo   = is_swa_br ? std::max<int64_t>(0, q_shift - (n_swa - 1)) : 0;
+    const int64_t n_hist = n_act - q;
 
     sycl::half * dst  = static_cast<sycl::half *>(mask->data);
     const size_t wg_c = (seq >= 128) ? 128 : 32;
@@ -319,17 +452,32 @@ void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * m
         if (r >= q || c >= seq) {
             return;
         }
-        const int64_t pos_q = uniform ? q_shift : (q_shift + r);
         bool keep = false;
-        if (is_swa_br) {
-            int64_t k_log = c - ring_head;
-            if (k_log < 0) {
-                k_log += seq;
+        if (is_tree) {
+            if (is_swa_br) {
+                int64_t k_log = c - ring_head;
+                if (k_log < 0) {
+                    k_log += seq;
+                }
+                const int64_t t_min = k_lo + (int64_t) k_min[(size_t) r];
+                if (k_log < n_act && k_log >= t_min) {
+                    keep = (k_log < n_hist) || (((anc_mask[(size_t) r] >> (int) (k_log - n_hist)) & 1u) != 0u);
+                }
+            } else {
+                keep = (c < n_hist) || (c < n_act && (((anc_mask[(size_t) r] >> (int) (c - n_hist)) & 1u) != 0u));
             }
-            keep = (k_log < n_act) && (k_log <= pos_q) && (k_log >= pos_q - (n_swa - 1));
         } else {
-            // pos_q < n_act, so cols [n_act..seq-1] also get -inf
-            keep = (c <= pos_q);
+            const int64_t pos_q = uniform ? q_shift : (q_shift + r);
+            if (is_swa_br) {
+                int64_t k_log = c - ring_head;
+                if (k_log < 0) {
+                    k_log += seq;
+                }
+                keep = (k_log < n_act) && (k_log <= pos_q) && (k_log >= pos_q - (n_swa - 1));
+            } else {
+                // pos_q < n_act, so cols [n_act..seq-1] also get -inf
+                keep = (c <= pos_q);
+            }
         }
         dst[(size_t) r * (size_t) seq + (size_t) c] = keep ? zero : ninf;
     });

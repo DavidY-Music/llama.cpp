@@ -175,8 +175,9 @@ struct server_batch {
         bool is_prompt; // for stats tracking
         int32_t decision_order = 0;
         int32_t decision_group = 0;
-        int32_t i_embd = -1; // row in embd, -1 if this is a token
-        std::vector<llama_seq_id> seq_ids; // non-empty for multi-seq tree tokens
+        int32_t  i_embd = -1; // row in embd, -1 if this is a token
+        uint16_t tree_anc_mask = 0; // ancestor bitmask for single-seq tree verify
+        bool     has_tree_anc_mask = false;
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -206,18 +207,18 @@ struct server_batch {
         return true;
     }
 
-    bool add_tree_token(llama_seq_id primary_seq, llama_token id, llama_pos pos, const std::vector<llama_seq_id> & seq_ids, bool logits) {
+    bool add_tree_token_single_seq(int32_t id_slot, llama_token id, llama_pos pos, uint16_t anc_mask, bool logits) {
         if ((int32_t) tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        GGML_ASSERT(!seq_ids.empty() && seq_ids[0] == primary_seq);
         token t;
-        t.id_slot   = 0;
-        t.token     = id;
-        t.pos       = { pos, 0, 0, 0 };
-        t.output    = logits;
-        t.is_prompt = false;
-        t.seq_ids   = seq_ids;
+        t.id_slot           = id_slot;
+        t.token             = id;
+        t.pos               = { pos, 0, 0, 0 };
+        t.output            = logits;
+        t.is_prompt         = false;
+        t.tree_anc_mask     = anc_mask;
+        t.has_tree_anc_mask = true;
         tokens.push_back(std::move(t));
         return true;
     }
@@ -287,10 +288,11 @@ struct server_batch {
             const auto & t = tokens[i];
             if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
-            } else if (!t.seq_ids.empty()) {
-                view.add(t.token, t.pos[0], t.seq_ids, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
+                if (t.has_tree_anc_mask) {
+                    view.set_tree_anc_mask(view.size() - 1, t.tree_anc_mask);
+                }
             }
             view.tokens.back().decision_order = t.decision_order;
             view.tokens.back().decision_group = t.decision_group;
@@ -337,7 +339,6 @@ struct server_slot {
     llama_tokens spec_draft;
     common_speculative_tree spec_tree;
     int32_t tree_max_branches = 1;
-    bool    spec_tree_seqs_synced = false;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -347,37 +348,12 @@ struct server_slot {
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
 
-    void sync_tree_seqs() {
-        if (tree_max_branches <= 1 || ctx_tgt == nullptr) {
-            return;
-        }
-        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
-        if (mem_tgt == nullptr) {
-            return;
-        }
-        for (int32_t s = 1; s < tree_max_branches; ++s) {
-            const llama_seq_id seq_s = id + s;
-            llama_memory_seq_rm(mem_tgt, seq_s, -1, -1);
-            llama_memory_seq_cp(mem_tgt, id, seq_s, -1, -1);
-        }
-        spec_tree_seqs_synced = true;
-    }
-
     void clear_tree_seqs() {
         spec_tree.nodes.clear();
         spec_tree.node_q.clear();
         spec_tree.max_branches  = 1;
         spec_tree.n_dft_steps   = 0;
         spec_tree.probabilistic = false;
-        if (tree_max_branches > 1 && ctx_tgt != nullptr) {
-            llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
-            if (mem_tgt != nullptr) {
-                for (int32_t s = 1; s < tree_max_branches; ++s) {
-                    llama_memory_seq_rm(mem_tgt, id + s, -1, -1);
-                }
-            }
-        }
-        spec_tree_seqs_synced = false;
     }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
@@ -545,7 +521,7 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        clear_seq_samplers(ctx_tgt, id, tree_max_branches);
+        clear_seq_samplers(ctx_tgt, id, 1);
         gpu_topk_smpls.clear();
 
         // clear alora start
@@ -709,28 +685,23 @@ struct server_slot {
             GGML_ASSERT(spec_i_batch.empty());
             GGML_ASSERT(spec_draft.empty());
             GGML_ASSERT(tree_max_branches > 1 && spec_tree.nodes.size() > 1);
-
-            if (!spec_tree_seqs_synced) {
-                sync_tree_seqs();
-            }
+            GGML_ASSERT(spec_tree.nodes.size() <= 16);
 
             const llama_pos pos0 = prompt.tokens.pos_next();
             SLT_DBG(*this, "generate_tree_draft: id=%d, #tokens=%zu, #nodes=%zu, pos0=%d\n",
                     sampled, prompt.tokens.size(), spec_tree.nodes.size(), pos0);
 
+            std::vector<uint16_t> anc_mask(spec_tree.nodes.size(), 0);
             for (size_t u = 0; u < spec_tree.nodes.size(); ++u) {
                 const auto & node = spec_tree.nodes[u];
-                std::vector<llama_seq_id> seq_ids;
-                seq_ids.reserve(tree_max_branches);
-                for (int32_t s = 0; s < tree_max_branches; ++s) {
-                    if (node.seq_mask & (1u << s)) {
-                        seq_ids.push_back(id + s);
-                    }
+                uint16_t m = (uint16_t) (1u << u);
+                if (u > 0) {
+                    GGML_ASSERT(node.parent >= 0 && (size_t) node.parent < u);
+                    m |= anc_mask[node.parent];
                 }
-                GGML_ASSERT(!seq_ids.empty());
-                GGML_ASSERT(seq_ids[0] == id + node.primary_seq);
+                anc_mask[u] = m;
                 spec_i_batch.push_back(batch.size());
-                add_ok &= batch.add_tree_token(id + node.primary_seq, node.tok, pos0 + node.depth, seq_ids, true);
+                add_ok &= batch.add_tree_token_single_seq(id, node.tok, pos0 + node.depth, m, true);
             }
         } else if (spec_draft.empty()) {
             // no speculative decoding
@@ -752,15 +723,6 @@ struct server_slot {
                 if (audio_stream) {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
                 }
-            } else if (tree_max_branches > 1 && spec != nullptr && common_speculative_is_tree_enabled(spec)) {
-                if (!spec_tree_seqs_synced) {
-                    sync_tree_seqs();
-                }
-                std::vector<llama_seq_id> seq_ids(tree_max_branches);
-                for (int32_t s = 0; s < tree_max_branches; ++s) {
-                    seq_ids[s] = id + s;
-                }
-                add_ok &= batch.add_tree_token(id, sampled, prompt.tokens.pos_next(), seq_ids, true);
             } else {
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
             }
@@ -1511,11 +1473,11 @@ private:
 
                 std::string headroom_reason;
                 if (common_check_tree_mtp_vram_headroom(params_base, req_branches, 1024ULL * 1024 * 1024, headroom_reason)) {
-                    params_base.n_seq_max_override            = req_branches;
+                    params_base.n_seq_max_override            = 0;
                     params_base.kv_unified                    = true;
                     params_base.speculative.tree_max_branches = req_branches;
                     apply_output_limits();
-                    SRV_INF("tree MTP enabled (strategy=%d, branches=%d, verify_max=%d, kv_unified=%s, swa_full=%s, probabilistic=%s)\n",
+                    SRV_INF("tree MTP enabled (strategy=%d, branches=%d, verify_max=%d, kv_unified=%s, swa_full=%s, probabilistic=%s, single_seq=true)\n",
                             (int) desired_tree_strategy, req_branches, params_base.speculative.tree_verify_max,
                             params_base.kv_unified ? "true" : "false",
                             params_base.swa_full ? "true" : "false",
@@ -1556,7 +1518,7 @@ private:
         };
 
         for (int attempt = 0; attempt < 2; ++attempt) {
-            const bool can_retry_linear = (attempt == 0 && params_base.n_seq_max_override > 0);
+            const bool can_retry_linear = (attempt == 0 && params_base.speculative.tree_max_branches >= 2);
             try {
                 llama_init = common_init_from_params(params_base);
 
@@ -2404,7 +2366,7 @@ private:
 
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
-                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                clear_seq_samplers(ctx_tgt, slot.id, 1);
                 slot.gpu_topk_smpls.clear();
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
                 if (spec && slot.tree_max_branches > 1) {
@@ -2415,25 +2377,19 @@ private:
                 if (spec && slot.tree_max_branches > 1) {
                     common_speculative_set_tree_enabled(spec.get(), true);
                 }
-                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                clear_seq_samplers(ctx_tgt, slot.id, 1);
                 slot.gpu_topk_smpls.clear();
                 const int32_t gpu_topk = common_sampler_backend_topk(slot.smpl.get());
                 if (gpu_topk > 0) {
                     auto sparams = llama_sampler_chain_default_params();
                     sparams.no_perf = true;
-                    slot.gpu_topk_smpls.reserve(slot.tree_max_branches);
-                    bool ok = true;
-                    for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
-                        server_slot::llama_sampler_ptr chain(llama_sampler_chain_init(sparams));
-                        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(gpu_topk));
-                        if (!llama_set_sampler(ctx_tgt, slot.id + s, chain.get())) {
-                            ok = false;
-                            break;
-                        }
+                    slot.gpu_topk_smpls.reserve(1);
+                    server_slot::llama_sampler_ptr chain(llama_sampler_chain_init(sparams));
+                    llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(gpu_topk));
+                    if (llama_set_sampler(ctx_tgt, slot.id, chain.get())) {
                         slot.gpu_topk_smpls.push_back(std::move(chain));
-                    }
-                    if (!ok) {
-                        clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                    } else {
+                        clear_seq_samplers(ctx_tgt, slot.id, 1);
                         slot.gpu_topk_smpls.clear();
                     }
                 }
@@ -2441,7 +2397,7 @@ private:
                 if (spec && slot.tree_max_branches > 1) {
                     common_speculative_set_tree_enabled(spec.get(), true);
                 }
-                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                clear_seq_samplers(ctx_tgt, slot.id, 1);
                 slot.gpu_topk_smpls.clear();
             }
 
@@ -2459,7 +2415,7 @@ private:
                 common_speculative_set_tree_enabled(spec.get(), true);
             }
             slot.smpl.reset();
-            clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+            clear_seq_samplers(ctx_tgt, slot.id, 1);
             slot.gpu_topk_smpls.clear();
         }
 
@@ -5357,7 +5313,6 @@ private:
                     accepted           = std::move(tres.accepted);
                     accepted_batch_idx = std::move(tres.accepted_batch_idx);
                     win_verify_node    = tres.win_verify_node;
-                    win_seq            = slot.id + nodes[win_verify_node].primary_seq;
                 } else {
                     std::vector<std::vector<int32_t>> children(n_nodes);
                     for (size_t u = 1; u < n_nodes; ++u) {
@@ -5392,7 +5347,6 @@ private:
                             break;
                         }
                         cur = matched;
-                        win_seq = slot.id + nodes[cur].primary_seq;
                         win_verify_node = cur;
                     }
                 }
@@ -5401,27 +5355,22 @@ private:
                 const int32_t win_verify_row = spec_i_batch[win_verify_node];
                 const size_t n_prompt_with_root = slot.prompt.tokens.size();
                 const llama_pos pos0 = slot.prompt.tokens.pos_next() - 1;
-                const llama_pos keep_end = pos0 + (llama_pos) n_draft_acc + 1;
 
-                // commit_verify_tree: keep winning path [0, keep_end) and mirror [pos0, keep_end) across branches
+                std::vector<int32_t> win_nodes;
+                for (int32_t cur = win_verify_node; cur >= 0; cur = nodes[cur].parent) {
+                    win_nodes.push_back(cur);
+                    if (cur == 0) {
+                        break;
+                    }
+                }
+                std::reverse(win_nodes.begin(), win_nodes.end());
+                GGML_ASSERT(!win_nodes.empty() && win_nodes[0] == 0);
+                GGML_ASSERT(win_nodes.size() == n_draft_acc + 1);
+
+                // commit_verify_tree: compact winning path into [pos0, pos0 + n_win) and free discarded nodes
                 llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
-                llama_memory_seq_rm(mem_tgt, win_seq, keep_end, -1);
-                for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
-                    const llama_seq_id seq_s = slot.id + s;
-                    if (seq_s != win_seq) {
-                        llama_memory_seq_rm(mem_tgt, seq_s, pos0, -1);
-                    }
-                }
-                // Compact before seq_cp so win_seq exclusively owns its accepted cells
-                if (n_draft_acc > 0) {
-                    llama_memory_seq_compact_range(mem_tgt, win_seq, pos0, keep_end);
-                }
-                for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
-                    const llama_seq_id seq_s = slot.id + s;
-                    if (seq_s != win_seq) {
-                        llama_memory_seq_cp(mem_tgt, win_seq, seq_s, pos0, keep_end);
-                    }
-                }
+                GGML_ASSERT(llama_memory_seq_commit_tree(
+                        mem_tgt, slot.id, pos0, (int32_t) n_nodes, win_nodes.data(), (int32_t) win_nodes.size()));
 
                 common_speculative_accept_tree(spec.get(), slot.id, win_verify_row);
 
@@ -5468,9 +5417,7 @@ private:
                         if (i < n_draft_acc) {
                             slot.prompt.tokens.keep_first(n_prompt_with_root + i);
                             const llama_pos trunc_pos = pos0 + (llama_pos) i + 1;
-                            for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
-                                llama_memory_seq_rm(mem_tgt, slot.id + s, trunc_pos, -1);
-                            }
+                            llama_memory_seq_rm(mem_tgt, slot.id, trunc_pos, -1);
                         }
                         slot.print_timings();
                         send_final_response(slot);

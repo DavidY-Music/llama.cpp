@@ -1692,6 +1692,89 @@ static void test_batch_topk_dma_and_reorder(testing & t) {
     });
 }
 
+static void test_tree_anc_mask(testing & t) {
+    llama_vocab vocab;
+
+    t.test("validation", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        const int32_t idx = bb.add_tok(5, 0, 0, true);
+
+        t.assert_true("negative idx rejected", !llama_batch_ext_set_tree_anc_mask(&bb.b, -1, 0x0001u));
+        t.assert_true("oob idx rejected",      !llama_batch_ext_set_tree_anc_mask(&bb.b,  1, 0x0001u));
+        t.assert_true("valid mask accepted",    llama_batch_ext_set_tree_anc_mask(&bb.b, idx, 0x0005u));
+        t.assert_true("double set rejected",   !llama_batch_ext_set_tree_anc_mask(&bb.b, idx, 0x0007u));
+        t.assert_true(bb.b.tokens[idx].has_tree_anc_mask);
+        t.assert_equal((uint16_t) 0x0005u, bb.b.tokens[idx].tree_anc_mask);
+    });
+
+    t.test("rejects_mixed_presence", [&](testing & t) {
+        llama_batch_allocr ba(1);
+
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t i0 = bb.add_tok(1, 0, 0, true);
+            bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_tree_anc_mask(&bb.b, i0, 0x0001u));
+            t.assert_true("first set, second unset", !ba.init(bb.b, vocab, false));
+        }
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            bb.add_tok(1, 0, 0, true);
+            const int32_t i1 = bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_tree_anc_mask(&bb.b, i1, 0x0003u));
+            t.assert_true("first unset, second set", !ba.init(bb.b, vocab, false));
+        }
+    });
+
+    t.test("propagates_across_split_simple", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        const uint16_t masks[5] = { 0x0001u, 0x0003u, 0x0005u, 0x000Bu, 0x0015u };
+        const llama_pos poss[5] = { 10, 11, 11, 12, 12 };
+        for (int i = 0; i < 5; ++i) {
+            const int32_t idx = bb.add_tok(20 + i, poss[i], 0, true);
+            t.assert_true(llama_batch_ext_set_tree_anc_mask(&bb.b, idx, masks[i]));
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        auto check_split = [&]() {
+            llama_ubatch ub0 = ba.split_simple(2);
+            t.assert_equal(2u, ub0.n_tokens);
+            t.assert_true(ub0.data != nullptr);
+            t.assert_equal((size_t) 2, ub0.data->tree_anc_mask.size());
+            t.assert_equal((uint16_t) 0x0001u, ub0.data->tree_anc_mask[0]);
+            t.assert_equal((uint16_t) 0x0003u, ub0.data->tree_anc_mask[1]);
+
+            llama_ubatch ub1 = ba.split_simple(2);
+            t.assert_equal(2u, ub1.n_tokens);
+            t.assert_true(ub1.data != nullptr);
+            t.assert_equal((size_t) 2, ub1.data->tree_anc_mask.size());
+            t.assert_equal((uint16_t) 0x0005u, ub1.data->tree_anc_mask[0]);
+            t.assert_equal((uint16_t) 0x000Bu, ub1.data->tree_anc_mask[1]);
+
+            llama_ubatch ub2 = ba.split_simple(2);
+            t.assert_equal(1u, ub2.n_tokens);
+            t.assert_true(ub2.data != nullptr);
+            t.assert_equal((size_t) 1, ub2.data->tree_anc_mask.size());
+            t.assert_equal((uint16_t) 0x0015u, ub2.data->tree_anc_mask[0]);
+
+            t.assert_equal(0u, ba.split_simple(2).n_tokens);
+        };
+
+        check_split();
+        ba.split_reset();
+        check_split();
+
+        batch_builder bb_plain(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        bb_plain.add_tok(1, 0, 0, true);
+        llama_batch_allocr ba_plain(1);
+        t.assert_true(ba_plain.init(bb_plain.b, vocab, false));
+        llama_ubatch ub_plain = ba_plain.split_simple(2);
+        t.assert_true(ub_plain.data != nullptr && ub_plain.data->tree_anc_mask.empty());
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1718,6 +1801,7 @@ int main(int argc, char ** argv) {
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
     t.test("state_rows",     test_state_rows);
+    t.test("tree_anc_mask",  test_tree_anc_mask);
     t.test("batch_topk_dma_and_reorder", test_batch_topk_dma_and_reorder);
 
     const int res = t.summary();

@@ -8198,6 +8198,26 @@ void ggml_set_input(struct ggml_tensor * tensor) {
     tensor->flags |= GGML_TENSOR_FLAG_INPUT;
 }
 
+static void ggml_pack_br_anc_mask(int32_t * op_params, int32_t n_tree, const uint16_t * anc_mask) {
+    for (int32_t i = 0; i < 8; ++i) {
+        const int32_t c0 = 2 * i;
+        const int32_t c1 = c0 + 1;
+        const uint32_t lo = (c0 < n_tree) ? (uint32_t) anc_mask[c0] : 0u;
+        const uint32_t hi = (c1 < n_tree) ? (uint32_t) anc_mask[c1] : 0u;
+        op_params[6 + i] = (int32_t) (lo | (hi << 16));
+    }
+}
+
+static void ggml_unpack_br_anc_mask(const int32_t * op_params, int32_t n_tree, uint16_t * anc_mask_out) {
+    if (anc_mask_out == NULL) {
+        return;
+    }
+    for (int32_t c = 0; c < n_tree; ++c) {
+        const uint32_t w = (uint32_t) op_params[6 + c / 2];
+        anc_mask_out[c] = (uint16_t) ((w >> (16 * (c & 1))) & 0xFFFFu);
+    }
+}
+
 void ggml_set_causal_br(struct ggml_tensor * tensor, bool value) {
     if (tensor == NULL) {
         return;
@@ -8206,19 +8226,12 @@ void ggml_set_causal_br(struct ggml_tensor * tensor, bool value) {
         GGML_ASSERT(tensor->op == GGML_OP_NONE);
         tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
         tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+        memset(tensor->op_params, 0, sizeof(tensor->op_params));
         tensor->op_params[0] = (tensor->ne[0] > 0 && tensor->ne[0] <= INT32_MAX) ? (int32_t) tensor->ne[0] : 0;
-        tensor->op_params[1] = 0;
-        tensor->op_params[2] = 0;
-        tensor->op_params[3] = 0;
-        tensor->op_params[4] = 0;
     } else {
         tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
         if (tensor->op == GGML_OP_NONE && !(tensor->flags & GGML_TENSOR_FLAG_SWA_BR)) {
-            tensor->op_params[0] = 0;
-            tensor->op_params[1] = 0;
-            tensor->op_params[2] = 0;
-            tensor->op_params[3] = 0;
-            tensor->op_params[4] = 0;
+            memset(tensor->op_params, 0, sizeof(tensor->op_params));
         }
     }
 }
@@ -8239,11 +8252,8 @@ void ggml_set_causal_br_n_kv(struct ggml_tensor * tensor, int64_t n_kv_used) {
     GGML_ASSERT(n_kv_used >= tensor->ne[1] && n_kv_used <= tensor->ne[0] && n_kv_used <= INT32_MAX);
     tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
     tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
     tensor->op_params[0] = (int32_t) n_kv_used;
-    tensor->op_params[1] = 0;
-    tensor->op_params[2] = 0;
-    tensor->op_params[3] = 0;
-    tensor->op_params[4] = 0;
 }
 
 void ggml_set_causal_br_n_kv_uniform(struct ggml_tensor * tensor, int64_t n_kv_used) {
@@ -8258,11 +8268,27 @@ void ggml_set_causal_br_n_kv_uniform(struct ggml_tensor * tensor, int64_t n_kv_u
     GGML_ASSERT(tensor->ne[1] >= 1 && n_kv_used >= 1 && n_kv_used <= tensor->ne[0] && n_kv_used <= INT32_MAX);
     tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
     tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
     tensor->op_params[0] = (int32_t) n_kv_used;
     tensor->op_params[1] = 1;
-    tensor->op_params[2] = 0;
-    tensor->op_params[3] = 0;
-    tensor->op_params[4] = 0;
+}
+
+void ggml_set_causal_br_tree(struct ggml_tensor * tensor, int64_t n_kv_used, int32_t n_tree, const uint16_t * anc_mask) {
+    if (tensor == NULL) {
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(n_tree >= 2 && n_tree <= 16);
+    GGML_ASSERT(tensor->ne[1] == n_tree);
+    GGML_ASSERT(anc_mask != NULL);
+    GGML_ASSERT(n_kv_used >= n_tree && n_kv_used <= tensor->ne[0] && n_kv_used <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
+    tensor->op_params[0] = (int32_t) n_kv_used;
+    tensor->op_params[1] = 2;
+    tensor->op_params[2] = n_tree;
+    ggml_pack_br_anc_mask(tensor->op_params, n_tree, anc_mask);
 }
 
 int64_t ggml_get_causal_br_n_kv(const struct ggml_tensor * tensor) {
@@ -8280,7 +8306,25 @@ bool ggml_get_causal_br_uniform(const struct ggml_tensor * tensor) {
     if (!ggml_is_causal_br(tensor) || tensor->op != GGML_OP_NONE) {
         return false;
     }
-    return tensor->op_params[1] != 0;
+    return tensor->op_params[1] == 1;
+}
+
+bool ggml_get_causal_br_tree(const struct ggml_tensor * tensor, int32_t * n_tree, uint16_t * anc_mask_out) {
+    if (n_tree != NULL) {
+        *n_tree = 0;
+    }
+    if (!ggml_is_causal_br(tensor) || tensor->op != GGML_OP_NONE || tensor->op_params[1] != 2) {
+        return false;
+    }
+    const int32_t q = tensor->op_params[2];
+    if (q < 2 || q > 16 || tensor->ne[1] != q) {
+        return false;
+    }
+    if (n_tree != NULL) {
+        *n_tree = q;
+    }
+    ggml_unpack_br_anc_mask(tensor->op_params, q, anc_mask_out);
+    return true;
 }
 
 void ggml_materialize_causal_br_f16_host(struct ggml_tensor * tensor) {
@@ -8299,19 +8343,38 @@ void ggml_materialize_causal_br_f16_host(struct ggml_tensor * tensor) {
     const int64_t q       = tensor->ne[1];
     const int64_t u       = ggml_get_causal_br_n_kv(tensor);
     const bool    uniform = ggml_get_causal_br_uniform(tensor);
+    int32_t  n_tree       = 0;
+    uint16_t anc_mask[16] = { 0 };
+    const bool is_tree    = ggml_get_causal_br_tree(tensor, &n_tree, anc_mask);
     GGML_ASSERT(uniform ? (u >= 1 && u <= seq) : (u >= q && u <= seq));
     const int64_t shift = u - q;
     uint16_t * dst = (uint16_t *) tensor->data;
 
-    for (int64_t r = 0; r < q; ++r) {
-        const int64_t raw_keep = uniform ? u : (shift + r + 1);
-        const int64_t n_keep   = (raw_keep < 0) ? 0 : ((raw_keep < u) ? raw_keep : u);
-        uint16_t * row = dst + r * seq;
-        if (n_keep > 0) {
-            memset(row, 0, (size_t) n_keep * sizeof(uint16_t));
+    if (is_tree) {
+        GGML_ASSERT(q == n_tree && q >= 2 && q <= 16);
+        for (int64_t r = 0; r < q; ++r) {
+            uint16_t * row = dst + r * seq;
+            if (shift > 0) {
+                memset(row, 0, (size_t) shift * sizeof(uint16_t));
+            }
+            for (int64_t k = 0; k < q; ++k) {
+                row[shift + k] = ((anc_mask[r] >> k) & 1u) ? 0x0000 : 0xFC00;
+            }
+            for (int64_t c = u; c < seq; ++c) {
+                row[c] = 0xFC00;
+            }
         }
-        for (int64_t c = n_keep; c < seq; ++c) {
-            row[c] = 0xFC00;
+    } else {
+        for (int64_t r = 0; r < q; ++r) {
+            const int64_t raw_keep = uniform ? u : (shift + r + 1);
+            const int64_t n_keep   = (raw_keep < 0) ? 0 : ((raw_keep < u) ? raw_keep : u);
+            uint16_t * row = dst + r * seq;
+            if (n_keep > 0) {
+                memset(row, 0, (size_t) n_keep * sizeof(uint16_t));
+            }
+            for (int64_t c = n_keep; c < seq; ++c) {
+                row[c] = 0xFC00;
+            }
         }
     }
 
@@ -8326,15 +8389,11 @@ void ggml_set_swa_br(struct ggml_tensor * tensor, bool value) {
         GGML_ASSERT(tensor->op == GGML_OP_NONE);
         tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
         tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
-        tensor->op_params[4] = 0;
+        memset(&tensor->op_params[4], 0, sizeof(tensor->op_params) - 4 * sizeof(int32_t));
     } else {
         tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
         if (tensor->op == GGML_OP_NONE && !(tensor->flags & GGML_TENSOR_FLAG_CAUSAL_BR)) {
-            tensor->op_params[0] = 0;
-            tensor->op_params[1] = 0;
-            tensor->op_params[2] = 0;
-            tensor->op_params[3] = 0;
-            tensor->op_params[4] = 0;
+            memset(tensor->op_params, 0, sizeof(tensor->op_params));
         }
     }
 }
@@ -8354,11 +8413,11 @@ void ggml_set_swa_br_params(struct ggml_tensor * tensor, int64_t n_kv_act, int64
     GGML_ASSERT(q_shift >= 0 && q_shift <= n_kv_act && q_shift <= INT32_MAX);
     tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
     tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
     tensor->op_params[0] = (int32_t) n_kv_act;
     tensor->op_params[1] = (int32_t) n_swa;
     tensor->op_params[2] = (int32_t) ring_head;
     tensor->op_params[3] = (int32_t) q_shift;
-    tensor->op_params[4] = 0;
 }
 
 void ggml_set_swa_br_params_uniform(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift) {
@@ -8376,11 +8435,49 @@ void ggml_set_swa_br_params_uniform(struct ggml_tensor * tensor, int64_t n_kv_ac
     GGML_ASSERT(q_shift >= 0 && q_shift - (n_swa - 1) < n_kv_act && q_shift <= INT32_MAX);
     tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
     tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
     tensor->op_params[0] = (int32_t) n_kv_act;
     tensor->op_params[1] = (int32_t) n_swa;
     tensor->op_params[2] = (int32_t) ring_head;
     tensor->op_params[3] = (int32_t) q_shift;
     tensor->op_params[4] = 1;
+}
+
+void ggml_set_swa_br_tree(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift_0, int32_t n_tree, const uint16_t * anc_mask, const uint8_t * k_min) {
+    if (tensor == NULL) {
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(n_tree >= 2 && n_tree <= 16);
+    GGML_ASSERT(tensor->ne[1] == n_tree);
+    GGML_ASSERT(anc_mask != NULL);
+    GGML_ASSERT(n_kv_act >= n_tree && n_kv_act <= tensor->ne[0] && n_kv_act <= INT32_MAX);
+    GGML_ASSERT(n_swa > 0 && n_swa <= INT32_MAX);
+    GGML_ASSERT(ring_head >= 0 && ring_head < tensor->ne[0] && ring_head <= INT32_MAX);
+    GGML_ASSERT(q_shift_0 >= 0 && q_shift_0 <= n_kv_act && q_shift_0 <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+    memset(tensor->op_params, 0, sizeof(tensor->op_params));
+    tensor->op_params[0] = (int32_t) n_kv_act;
+    tensor->op_params[1] = (int32_t) n_swa;
+    tensor->op_params[2] = (int32_t) ring_head;
+    tensor->op_params[3] = (int32_t) q_shift_0;
+    tensor->op_params[4] = 2;
+    tensor->op_params[5] = n_tree;
+    ggml_pack_br_anc_mask(tensor->op_params, n_tree, anc_mask);
+    uint32_t kmin_w0 = 0;
+    uint32_t kmin_w1 = 0;
+    for (int32_t c = 0; c < n_tree; ++c) {
+        const uint8_t km = (k_min != NULL) ? k_min[c] : 0;
+        GGML_ASSERT(km <= 15);
+        if (c < 8) {
+            kmin_w0 |= ((uint32_t) km) << (4 * c);
+        } else {
+            kmin_w1 |= ((uint32_t) km) << (4 * (c - 8));
+        }
+    }
+    tensor->op_params[14] = (int32_t) kmin_w0;
+    tensor->op_params[15] = (int32_t) kmin_w1;
 }
 
 void ggml_get_swa_br_params(const struct ggml_tensor * tensor, int64_t * n_kv_act, int64_t * n_swa, int64_t * ring_head, int64_t * q_shift) {
@@ -8402,7 +8499,31 @@ bool ggml_get_swa_br_uniform(const struct ggml_tensor * tensor) {
     if (!ggml_is_swa_br(tensor) || tensor->op != GGML_OP_NONE) {
         return false;
     }
-    return tensor->op_params[4] != 0;
+    return tensor->op_params[4] == 1;
+}
+
+bool ggml_get_swa_br_tree(const struct ggml_tensor * tensor, int32_t * n_tree, uint16_t * anc_mask_out, uint8_t * k_min_out) {
+    if (n_tree != NULL) {
+        *n_tree = 0;
+    }
+    if (!ggml_is_swa_br(tensor) || tensor->op != GGML_OP_NONE || tensor->op_params[4] != 2) {
+        return false;
+    }
+    const int32_t q = tensor->op_params[5];
+    if (q < 2 || q > 16 || tensor->ne[1] != q) {
+        return false;
+    }
+    if (n_tree != NULL) {
+        *n_tree = q;
+    }
+    ggml_unpack_br_anc_mask(tensor->op_params, q, anc_mask_out);
+    if (k_min_out != NULL) {
+        for (int32_t c = 0; c < q; ++c) {
+            const uint32_t w = (uint32_t) tensor->op_params[14 + c / 8];
+            k_min_out[c] = (uint8_t) ((w >> (4 * (c % 8))) & 0xFu);
+        }
+    }
+    return true;
 }
 
 void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor) {
@@ -8420,6 +8541,10 @@ void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor) {
     const int64_t seq     = tensor->ne[0];
     const int64_t q       = tensor->ne[1];
     const bool    uniform = ggml_get_swa_br_uniform(tensor);
+    int32_t  n_tree       = 0;
+    uint16_t anc_mask[16] = { 0 };
+    uint8_t  k_min[16]    = { 0 };
+    const bool is_tree    = ggml_get_swa_br_tree(tensor, &n_tree, anc_mask, k_min);
     int64_t n_kv_act  = 0;
     int64_t n_swa     = 0;
     int64_t ring_head = 0;
@@ -8437,14 +8562,33 @@ void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor) {
         dst[i] = 0xFC00;
     }
 
-    for (int64_t c = 0; c < q; ++c) {
-        const int64_t q_pos  = uniform ? q_shift : (q_shift + c);
-        const int64_t raw_lo = q_pos - (n_swa - 1);
-        const int64_t t_lo   = raw_lo > 0 ? raw_lo : 0;
-        const int64_t t_hi   = (n_kv_act - 1) < q_pos ? (n_kv_act - 1) : q_pos;
-        uint16_t * row = dst + c * seq;
-        for (int64_t t = t_lo; t <= t_hi; ++t) {
-            row[(ring_head + t) % seq] = 0x0000;
+    if (is_tree) {
+        GGML_ASSERT(q == n_tree && q >= 2 && q <= 16 && n_kv_act >= q);
+        const int64_t raw_lo = q_shift - (n_swa - 1);
+        const int64_t k_lo   = raw_lo > 0 ? raw_lo : 0;
+        const int64_t n_hist = n_kv_act - q;
+        for (int64_t r = 0; r < q; ++r) {
+            const int64_t t_min = k_lo + (int64_t) k_min[r];
+            uint16_t * row = dst + r * seq;
+            for (int64_t t = t_min; t < n_hist; ++t) {
+                row[(ring_head + t) % seq] = 0x0000;
+            }
+            for (int64_t k = 0; k < q; ++k) {
+                if (((anc_mask[r] >> k) & 1u) != 0u && n_hist + k >= t_min) {
+                    row[(ring_head + n_hist + k) % seq] = 0x0000;
+                }
+            }
+        }
+    } else {
+        for (int64_t c = 0; c < q; ++c) {
+            const int64_t q_pos  = uniform ? q_shift : (q_shift + c);
+            const int64_t raw_lo = q_pos - (n_swa - 1);
+            const int64_t t_lo   = raw_lo > 0 ? raw_lo : 0;
+            const int64_t t_hi   = (n_kv_act - 1) < q_pos ? (n_kv_act - 1) : q_pos;
+            uint16_t * row = dst + c * seq;
+            for (int64_t t = t_lo; t <= t_hi; ++t) {
+                row[(ring_head + t) % seq] = 0x0000;
+            }
         }
     }
 

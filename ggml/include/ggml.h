@@ -733,15 +733,19 @@ extern "C" {
     GGML_API bool ggml_is_causal_br(const struct ggml_tensor * tensor);
     GGML_API void    ggml_set_causal_br_n_kv(struct ggml_tensor * tensor, int64_t n_kv_used);
     GGML_API void    ggml_set_causal_br_n_kv_uniform(struct ggml_tensor * tensor, int64_t n_kv_used);
+    GGML_API void    ggml_set_causal_br_tree(struct ggml_tensor * tensor, int64_t n_kv_used, int32_t n_tree, const uint16_t * anc_mask);
     GGML_API int64_t ggml_get_causal_br_n_kv(const struct ggml_tensor * tensor);
     GGML_API bool    ggml_get_causal_br_uniform(const struct ggml_tensor * tensor);
+    GGML_API bool    ggml_get_causal_br_tree(const struct ggml_tensor * tensor, int32_t * n_tree, uint16_t * anc_mask_out);
     GGML_API void ggml_materialize_causal_br_f16_host(struct ggml_tensor * tensor);
     GGML_API void ggml_set_swa_br(struct ggml_tensor * tensor, bool value);
     GGML_API bool ggml_is_swa_br(const struct ggml_tensor * tensor);
     GGML_API void ggml_set_swa_br_params(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift);
     GGML_API void ggml_set_swa_br_params_uniform(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift);
+    GGML_API void ggml_set_swa_br_tree(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift_0, int32_t n_tree, const uint16_t * anc_mask, const uint8_t * k_min);
     GGML_API void ggml_get_swa_br_params(const struct ggml_tensor * tensor, int64_t * n_kv_act, int64_t * n_swa, int64_t * ring_head, int64_t * q_shift);
     GGML_API bool ggml_get_swa_br_uniform(const struct ggml_tensor * tensor);
+    GGML_API bool ggml_get_swa_br_tree(const struct ggml_tensor * tensor, int32_t * n_tree, uint16_t * anc_mask_out, uint8_t * k_min_out);
     GGML_API void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor);
 
     //

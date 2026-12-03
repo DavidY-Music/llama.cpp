@@ -447,29 +447,38 @@ bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {
 }
 
 bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask(int device, const ggml_tensor * dst) {
-    if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[3] == nullptr) {
+    if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT ||
+        dst->src[0] == nullptr || dst->src[1] == nullptr || dst->src[3] == nullptr) {
         return false;
     }
     const ggml_tensor * mask = dst->src[3];
+    const bool is_cbr = ggml_is_causal_br(mask);
+    const bool is_sbr = ggml_is_swa_br(mask);
+    if (is_cbr == is_sbr) {
+        return false;
+    }
+    const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
+    const bool is_tree    = is_cbr ? ggml_get_causal_br_tree(mask, nullptr, nullptr)
+                                   : ggml_get_swa_br_tree(mask, nullptr, nullptr, nullptr);
     const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(device, dst);
     if (fk == BEST_FATTN_KERNEL_DPAS_PREFILL) {
-        return (ggml_is_causal_br(mask) && !ggml_get_causal_br_uniform(mask)) ||
-               (ggml_is_swa_br(mask) && !ggml_get_swa_br_uniform(mask));
+        return !is_uniform && !is_tree;
     }
     if (fk == BEST_FATTN_KERNEL_ONEDNN) {
-        return ggml_is_causal_br(mask) && !ggml_get_causal_br_uniform(mask);
+        return is_cbr && !is_uniform && !is_tree;
     }
     if (fk == BEST_FATTN_KERNEL_DPAS) {
-        const bool is_cbr     = ggml_is_causal_br(mask);
-        const bool is_sbr     = ggml_is_swa_br(mask);
-        const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : (is_sbr ? ggml_get_swa_br_uniform(mask) : false);
-        return dst->src[0] != nullptr && dst->src[1] != nullptr &&
-               (dst->src[0]->ne[1] == 1 || is_uniform) &&
-               mask->ne[0] == dst->src[1]->ne[1] &&
-               (mask->ne[1] == 1 || (is_uniform && mask->ne[1] >= dst->src[0]->ne[1])) &&
-               mask->ne[2] == 1 && mask->ne[3] == 1 &&
-               ggml_get_op_params_i32(dst, 4) <= 0 &&
-               (is_cbr || is_sbr);
+        if (mask->ne[0] != dst->src[1]->ne[1] ||
+            mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            ggml_get_op_params_i32(dst, 4) > 0) {
+            return false;
+        }
+        if (is_tree) {
+            return dst->src[0]->ne[1] >= 2 && dst->src[0]->ne[1] <= 16 &&
+                   mask->ne[1] == dst->src[0]->ne[1];
+        }
+        return (dst->src[0]->ne[1] == 1 || is_uniform) &&
+               (mask->ne[1] == 1 || (is_uniform && mask->ne[1] >= dst->src[0]->ne[1]));
     }
     return false;
 }
@@ -486,6 +495,18 @@ bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask_graph_safe(int device
     const bool is_sbr = ggml_is_swa_br(mask);
     if (!is_cbr && !is_sbr) {
         return false;
+    }
+    const bool is_tree = is_cbr ? ggml_get_causal_br_tree(mask, nullptr, nullptr)
+                                : ggml_get_swa_br_tree(mask, nullptr, nullptr, nullptr);
+    if (is_tree) {
+        if (Q->ne[1] < 2 || Q->ne[1] > 16 || ggml_get_op_params_i32(dst, 4) > 0 ||
+            mask->ne[0] != K->ne[1] || mask->ne[1] != Q->ne[1] ||
+            mask->ne[2] != 1 || mask->ne[3] != 1 ||
+            ggml_nbytes(mask) < 20 * sizeof(int32_t)) {
+            return false;
+        }
+        return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_DPAS &&
+               ggml_sycl_fattn_onednn_has_br_meta(device, mask);
     }
     const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
     if ((Q->ne[1] != 1 && !is_uniform) || ggml_get_op_params_i32(dst, 4) > 0 ||

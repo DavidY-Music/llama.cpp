@@ -150,6 +150,14 @@ struct llama_memory_i {
         GGML_UNUSED(p1);
         return false;
     }
+    virtual bool seq_commit_tree(llama_seq_id seq_id, llama_pos pos0, int32_t n_nodes, const int32_t * win_nodes, int32_t n_win) {
+        GGML_UNUSED(seq_id);
+        GGML_UNUSED(pos0);
+        GGML_UNUSED(n_nodes);
+        GGML_UNUSED(win_nodes);
+        GGML_UNUSED(n_win);
+        return false;
+    }
 
     virtual llama_pos seq_pos_min(llama_seq_id seq_id) const = 0;
     virtual llama_pos seq_pos_max(llama_seq_id seq_id) const = 0;

@@ -839,6 +839,16 @@ extern "C" {
                  llama_pos p0,
                  llama_pos p1);
 
+    // Commits a winning path of a verified tree in seq_id to positions [pos0, pos0 + n_win) and frees other tree nodes
+    // Returns false if tree commit is unsupported or fails
+    LLAMA_API bool llama_memory_seq_commit_tree(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos pos0,
+                   int32_t n_nodes,
+             const int32_t * win_nodes,
+                   int32_t n_win);
+
     // Returns the smallest position present in the memory for the specified sequence
     // This is typically non-zero only for SWA caches
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
@@ -1094,6 +1104,10 @@ extern "C" {
     // Write the nextn state of entry idx to row `row` of the h_nextn device buffer of the context set with llama_set_ctx_state_dst().
     // All entries of a batch have a state out row, or none.
     LLAMA_API bool llama_batch_ext_set_embd_state_out_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
+
+    // Set the tree ancestor bitmask (bit k = 1 if node k is an ancestor of entry idx, including self).
+    // All entries of a batch have a tree ancestor mask, or none.
+    LLAMA_API bool llama_batch_ext_set_tree_anc_mask(struct llama_batch_ext * batch, int32_t idx, uint16_t anc_mask);
 
     // Set if output embeddings should be available for the token at index idx in the batch
     // Note: for now, this is equivalent to setting the output logits

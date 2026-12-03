@@ -310,6 +310,7 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                 const int    active_ne11 = p.br_meta ? sycl::min(p.ne11, sycl::max(0, p.br_meta[0])) : p.ne11;
                 const int    ring_off    = p.br_meta ? p.br_meta[1] : p.kv_ring_off;
                 const int    ring_len    = p.br_meta ? p.br_meta[2] : p.kv_ring_len;
+                const int    tree_base   = p.br_meta ? p.br_meta[3] : -1;
                 const int    k_begin     = split * p.chunk;
                 const int    k_end       = sycl::min(k_begin + p.chunk, active_ne11);
                 const char * Kh      = p.K + seq * p.nb13 + kvh * p.nb12;
@@ -497,7 +498,15 @@ static void fattn_dpas_kernel(const fa_dpas_params p, const int nkvh, const int 
                                     const int r = t * 8 + m;
                                     const int c = c0 + r / G;
                                     if (r < R) {
-                                        const bool  ok = jv && c < p.ne01;
+                                        bool ok = jv && c < p.ne01;
+                                        if (ok && tree_base >= 0) {
+                                            const uint32_t tw = (uint32_t) p.br_meta[4 + c];
+                                            ok = j >= (int) (tw >> 16);
+                                            if (ok && j >= tree_base) {
+                                                const int d = j - tree_base;
+                                                ok = d < 16 && (((tw & 0xFFFFu) >> d) & 1u) != 0u;
+                                            }
+                                        }
                                         const float mv = (ok && mrow) ? static_cast<float>(mrow[((int64_t) c * p.nb31) / (int64_t) sizeof(sycl::half) + j]) : 0.0f;
                                         sS[r * SS + kg * 16 + lane] = ok ? s[tt][m] + mv : -INFINITY;
                                     }
@@ -698,22 +707,27 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
         const bool is_cbr     = ggml_is_causal_br(mask);
         const bool is_sbr     = ggml_is_swa_br(mask);
         const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : (is_sbr ? ggml_get_swa_br_uniform(mask) : false);
-        if ((ne01 == 1 || is_uniform) && (is_cbr || is_sbr)) {
-            if (ggml_nbytes(mask) >= 4 * sizeof(int32_t) &&
+        const bool is_tree    = is_cbr ? ggml_get_causal_br_tree(mask, nullptr, nullptr)
+                                       : (is_sbr ? ggml_get_swa_br_tree(mask, nullptr, nullptr, nullptr) : false);
+        if ((ne01 == 1 || is_uniform || (is_tree && ne01 >= 2 && ne01 <= 16 && mask->ne[1] == ne01)) &&
+            (is_cbr || is_sbr)) {
+            const size_t min_meta_bytes = (size_t) (is_tree ? 20 : 4) * sizeof(int32_t);
+            if (ggml_nbytes(mask) >= min_meta_bytes &&
                 ggml_sycl_fattn_onednn_has_br_meta(ctx.device, mask)) {
                 if (is_cbr) {
                     ne11 = (int) K->ne[1];
                 } else {
                     int64_t n_act = 0, n_swa = 0, ring_head = 0, q_shift = 0;
                     ggml_get_swa_br_params(mask, &n_act, &n_swa, &ring_head, &q_shift);
-                    ne11 = (int) std::min<int64_t>(K->ne[1], n_swa > 0 ? n_swa : K->ne[1]);
+                    const int64_t swa_lim = n_swa > 0 ? (is_tree ? (n_swa + (int64_t) ne01 - 1) : n_swa) : K->ne[1];
+                    ne11 = (int) std::min<int64_t>(K->ne[1], swa_lim);
                 }
                 p.ne11    = ne11;
                 p.br_meta = (const int32_t *) mask->data;
                 p.mask    = nullptr;
                 p.nb31    = 0;
                 p.nb33    = 0;
-            } else if (is_cbr) {
+            } else if (!is_tree && is_cbr) {
                 const int64_t n_act = ggml_get_causal_br_n_kv(mask);
                 if (n_act >= 1 && n_act <= K->ne[1]) {
                     ne11   = (int) n_act;
@@ -722,7 +736,7 @@ static void fattn_dpas_case(ggml_backend_sycl_context & ctx, ggml_tensor * dst) 
                     p.nb31 = 0;
                     p.nb33 = 0;
                 }
-            } else {
+            } else if (!is_tree) {
                 int64_t n_act     = 0;
                 int64_t n_swa     = 0;
                 int64_t ring_head = 0;

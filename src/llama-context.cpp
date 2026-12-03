@@ -5450,6 +5450,20 @@ bool llama_memory_seq_compact_range(
     return mem->seq_compact_range(seq_id, p0, p1);
 }
 
+bool llama_memory_seq_commit_tree(
+        llama_memory_t mem,
+          llama_seq_id seq_id,
+             llama_pos pos0,
+               int32_t n_nodes,
+         const int32_t * win_nodes,
+               int32_t n_win) {
+    if (!mem) {
+        return false;
+    }
+
+    return mem->seq_commit_tree(seq_id, pos0, n_nodes, win_nodes, n_win);
+}
+
 llama_pos llama_memory_seq_pos_min(
         llama_memory_t mem,
           llama_seq_id seq_id) {

@@ -1267,7 +1267,7 @@ bool common_check_tree_mtp_vram_headroom(
         common_fit_apply(params_lin, mparams_lin, cparams_lin);
 
         common_params params_tree = params_lin;
-        params_tree.n_seq_max_override = req_branches;
+        params_tree.n_seq_max_override = 0;
         params_tree.kv_unified = true;
         params_tree.swa_full = params_base.swa_full;
 

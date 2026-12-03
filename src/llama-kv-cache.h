@@ -143,6 +143,7 @@ public:
     void seq_add (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, llama_pos shift) override;
     void seq_div (llama_seq_id seq_id,                              llama_pos p0, llama_pos p1, int d) override;
     bool seq_compact_range(llama_seq_id seq_id,                     llama_pos p0, llama_pos p1) override;
+    bool seq_commit_tree  (llama_seq_id seq_id,                     llama_pos pos0, int32_t n_nodes, const int32_t * win_nodes, int32_t n_win) override;
 
     llama_pos seq_pos_min(llama_seq_id seq_id) const override;
     llama_pos seq_pos_max(llama_seq_id seq_id) const override;
@@ -294,6 +295,14 @@ private:
         ggml_tensor * v_rot = nullptr;
     };
 
+    static bool kv_layers_valid(const std::vector<kv_layer> & layers);
+    static bool move_kv_cells_batched(
+            const std::vector<kv_layer> & layers,
+            llama_kv_cells & cells,
+            llama_seq_id seq_id,
+            const std::vector<std::pair<uint32_t, uint32_t>> & moves,
+            bool rm_dst_first);
+
     bool v_trans = true;  // the value tensor is transposed
 
     const uint32_t n_seq_max = 1;
@@ -346,6 +355,10 @@ private:
 
     // pending stream copies that will be applied during the next update
     stream_copy_info sc_info;
+
+    // single-stream tree verification tracking for mask build and winning-path commit
+    llama_seq_id last_tree_seq = -1;
+    std::vector<uint32_t> last_tree_cells;
 
     std::vector<kv_layer> layers;
 

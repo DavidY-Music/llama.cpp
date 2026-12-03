@@ -2121,7 +2121,7 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
                !chain_heads &&
                n_batch_tgt >= tree_verify_max &&
                params.ctx_tgt != nullptr &&
-               llama_n_seq_max(params.ctx_tgt) >= (uint32_t) eff_branches;
+               llama_n_seq_max(params.ctx_tgt) >= 1;
     }
 
     void update_n_max() {

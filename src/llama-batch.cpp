@@ -63,6 +63,7 @@ bool llama_batch_allocr::init(
     const bool has_row           = batch_inp.tokens[0].embd_row >= 0;
     const bool has_state_row     = batch_inp.tokens[0].state_row >= 0;
     const bool has_state_out_row = batch_inp.tokens[0].state_out_row >= 0;
+    const bool has_tree_anc_mask = batch_inp.tokens[0].has_tree_anc_mask;
 
     if (has_state && has_state_row) {
         LLAMA_LOG_ERROR("%s: the entries have a state embedding and a state row\n", __func__);
@@ -101,6 +102,11 @@ bool llama_batch_allocr::init(
 
         if ((batch_inp.tokens[i].state_out_row >= 0) != has_state_out_row) {
             LLAMA_LOG_ERROR("%s: all entries in the batch must have the same state out row presence\n", __func__);
+            return false;
+        }
+
+        if (batch_inp.tokens[i].has_tree_anc_mask != has_tree_anc_mask) {
+            LLAMA_LOG_ERROR("%s: all entries in the batch must have the same tree ancestor mask presence\n", __func__);
             return false;
         }
 
@@ -185,6 +191,13 @@ bool llama_batch_allocr::init(
         state_out_row_vec.resize(n_tok);
         for (int32_t i = 0; i < n_tok; ++i) {
             state_out_row_vec[i] = batch_inp.tokens[i].state_out_row;
+        }
+    }
+
+    if (has_tree_anc_mask) {
+        tree_anc_mask_vec.resize(n_tok);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            tree_anc_mask_vec[i] = batch_inp.tokens[i].tree_anc_mask;
         }
     }
 
@@ -900,6 +913,7 @@ void llama_batch_allocr::clear() {
     embd_row_vec.clear();
     state_row_vec.clear();
     state_out_row_vec.clear();
+    tree_anc_mask_vec.clear();
     seq_id_data .clear();
     pos         .clear();
     n_seq_id    .clear();
@@ -947,6 +961,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
     const bool has_srow_out = !state_out_row_vec.empty();
+    const bool has_tree_anc = !tree_anc_mask_vec.empty();
 
     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
@@ -958,6 +973,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->embd_row  .resize(has_row ? n_tokens : 0);
     udata->embd_state_row.resize(has_srow ? n_tokens : 0);
     udata->embd_state_out_row.resize(has_srow_out ? n_tokens : 0);
+    udata->tree_anc_mask.resize(has_tree_anc ? n_tokens : 0);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
     udata->seq_id    .resize(n_tokens);
@@ -1000,6 +1016,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (has_srow_out) {
             udata->embd_state_out_row[i] = state_out_row_vec[idxs[i]];
+        }
+
+        if (has_tree_anc) {
+            udata->tree_anc_mask[i] = tree_anc_mask_vec[idxs[i]];
         }
 
         for (size_t j = 0; j < (size_t)n_pos_per_embd; ++j) {
@@ -1449,6 +1469,24 @@ bool llama_batch_ext::set_token_state_out_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool llama_batch_ext::set_tree_anc_mask(int32_t idx, uint16_t anc_mask) {
+    if (idx < 0 || idx >= (int32_t) tokens.size()) {
+        return false;
+    }
+
+    token & t = tokens[idx];
+
+    if (t.has_tree_anc_mask) {
+        LLAMA_LOG_ERROR("%s: entry %d already has a tree ancestor mask\n", __func__, idx);
+        return false;
+    }
+
+    t.has_tree_anc_mask = true;
+    t.tree_anc_mask = anc_mask;
+
+    return true;
+}
+
 bool llama_batch_ext::set_token_pos(int32_t idx, const llama_pos * pos_in) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
@@ -1564,6 +1602,10 @@ bool llama_batch_ext_set_embd_state_row(llama_batch_ext * batch, int32_t idx, in
 
 bool llama_batch_ext_set_embd_state_out_row(llama_batch_ext * batch, int32_t idx, int32_t row) {
     return batch->set_token_state_out_row(idx, row);
+}
+
+bool llama_batch_ext_set_tree_anc_mask(llama_batch_ext * batch, int32_t idx, uint16_t anc_mask) {
+    return batch ? batch->set_tree_anc_mask(idx, anc_mask) : false;
 }
 
 bool llama_batch_ext_set_output_embd(llama_batch_ext * batch, int32_t idx, bool value) {

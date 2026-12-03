@@ -146,6 +146,13 @@ bool llama_kv_cache_iswa::seq_compact_range(llama_seq_id seq_id, llama_pos p0, l
     return res_base && res_swa;
 }
 
+bool llama_kv_cache_iswa::seq_commit_tree(llama_seq_id seq_id, llama_pos pos0, int32_t n_nodes, const int32_t * win_nodes, int32_t n_win) {
+    const bool res_base = kv_base->seq_commit_tree(seq_id, pos0, n_nodes, win_nodes, n_win);
+    const bool res_swa  = kv_swa ->seq_commit_tree(seq_id, pos0, n_nodes, win_nodes, n_win);
+
+    return res_base && res_swa;
+}
+
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
     // the base cache is a superset of the SWA cache, so we can just check the SWA cache
     return kv_swa->seq_pos_min(seq_id);

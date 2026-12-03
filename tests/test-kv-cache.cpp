@@ -723,6 +723,448 @@ static void test_seq_compact_range() {
     }
 }
 
+static void test_br_tree_flags_and_commit() {
+    auto insert_tree_tokens = [](
+            llama_kv_cache & kv,
+            llama_seq_id seq_id,
+            const std::vector<llama_pos> & pos,
+            const std::vector<uint16_t> & anc_mask) -> std::vector<uint32_t> {
+        GGML_ASSERT(pos.size() == anc_mask.size());
+        std::vector<std::vector<llama_seq_id>> seqs(pos.size(), { seq_id });
+        llama_ubatch ub = make_test_ubatch(seqs, pos);
+        auto * data = const_cast<llama_ubatch::data_t *>(ub.data.get());
+        data->tree_anc_mask = anc_mask;
+        const auto sinfo = kv.find_slot(ub, false);
+        GGML_ASSERT(!sinfo.empty() && sinfo.idxs.size() == 1);
+        kv.apply_ubatch(sinfo, ub);
+        return sinfo.idxs[0];
+    };
+
+    auto make_mask = [](ggml_type type, int64_t n_kv, int64_t n_q, ggml_context_ptr & ctx, ggml_backend_buffer_ptr & buf) {
+        ctx.reset(ggml_init({ 2 * ggml_tensor_overhead(), nullptr, true }));
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), type, n_kv, n_q);
+        buf.reset(ggml_backend_alloc_ctx_tensors_from_buft(ctx.get(), ggml_backend_cpu_buffer_type()));
+        llm_attn_mask m = {};
+        m.raw  = t;
+        m.n_kv = (uint32_t) n_kv;
+        return m;
+    };
+
+    // 1. causal_br tree flag round-trip and host materialization (8-node and 12-node trees)
+    {
+        for (int32_t n_tree : { 8, 12 }) {
+            const int64_t n_kv   = 24;
+            const int64_t n_hist = n_tree == 8 ? 4 : 5;
+            const int64_t n_used = n_hist + n_tree;
+
+            std::vector<uint16_t> anc(n_tree);
+            const std::vector<int32_t> parents8  = { -1, 0, 0, 0, 1, 2, 4, 5 };
+            const std::vector<int32_t> parents12 = { -1, 0, 0, 0, 0, 1, 2, 3, 5, 6, 8, 9 };
+            const auto & parents = n_tree == 8 ? parents8 : parents12;
+            for (int32_t u = 0; u < n_tree; ++u) {
+                anc[u] = (uint16_t) (1u << u);
+                if (parents[u] >= 0) {
+                    anc[u] |= anc[parents[u]];
+                }
+            }
+
+            ggml_context_ptr ctx(ggml_init({ 1024 + (size_t) (n_kv * n_tree * sizeof(uint16_t) * 2), nullptr, false }));
+            ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_kv, n_tree);
+
+            ggml_set_causal_br_tree(t, n_used, n_tree, anc.data());
+            GGML_ASSERT(ggml_is_causal_br(t));
+            GGML_ASSERT(!ggml_get_causal_br_uniform(t));
+            GGML_ASSERT(ggml_get_causal_br_n_kv(t) == n_used);
+
+            int32_t got_n = 0;
+            uint16_t got_anc[16] = {};
+            GGML_ASSERT(ggml_get_causal_br_tree(t, &got_n, got_anc));
+            GGML_ASSERT(got_n == n_tree);
+            for (int32_t u = 0; u < n_tree; ++u) {
+                GGML_ASSERT(got_anc[u] == anc[u]);
+            }
+
+            ggml_materialize_causal_br_f16_host(t);
+            GGML_ASSERT(!ggml_is_causal_br(t));
+            GGML_ASSERT(!ggml_get_causal_br_tree(t, nullptr, nullptr));
+
+            const uint16_t * data = static_cast<const uint16_t *>(t->data);
+            for (int64_t r = 0; r < n_tree; ++r) {
+                for (int64_t c = 0; c < n_kv; ++c) {
+                    const bool keep = (c < n_hist) || (c < n_used && (((anc[r] >> (c - n_hist)) & 1u) != 0u));
+                    GGML_ASSERT(data[r * n_kv + c] == (keep ? 0x0000 : 0xFC00));
+                }
+            }
+
+            ggml_set_causal_br_tree(t, n_used, n_tree, anc.data());
+            ggml_set_causal_br(t, false);
+            GGML_ASSERT(!ggml_is_causal_br(t));
+            GGML_ASSERT(!ggml_get_causal_br_tree(t, nullptr, nullptr));
+        }
+    }
+
+    // 2. swa_br tree flag round-trip and wrapped-ring materialization with non-zero k_min
+    {
+        constexpr int64_t n_kv      = 16;
+        constexpr int64_t n_act     = 14;
+        constexpr int64_t n_swa     = 8;
+        constexpr int64_t ring_head = 11;
+        constexpr int64_t q_shift_0 = 9;
+        constexpr int32_t n_tree    = 8;
+        constexpr int64_t n_hist    = n_act - n_tree;
+        constexpr int64_t k_lo      = q_shift_0 - (n_swa - 1); // 2
+
+        const int32_t  depths[n_tree]  = { 0, 1, 1, 1, 2, 2, 3, 3 };
+        const int32_t  parents[n_tree] = { -1, 0, 0, 0, 1, 2, 4, 5 };
+        uint16_t anc[n_tree] = {};
+        uint8_t  k_min[n_tree] = {};
+        for (int32_t u = 0; u < n_tree; ++u) {
+            anc[u] = (uint16_t) (1u << u);
+            if (parents[u] >= 0) {
+                anc[u] |= anc[parents[u]];
+            }
+            const int64_t raw = (q_shift_0 + depths[u] - (n_swa - 1)) - k_lo;
+            k_min[u] = (uint8_t) std::clamp<int64_t>(raw, 0, 15);
+        }
+
+        ggml_context_ptr ctx(ggml_init({ 1024 + (size_t) (n_kv * n_tree * sizeof(uint16_t) * 2), nullptr, false }));
+        ggml_tensor * t = ggml_new_tensor_2d(ctx.get(), GGML_TYPE_F16, n_kv, n_tree);
+
+        ggml_set_swa_br_tree(t, n_act, n_swa, ring_head, q_shift_0, n_tree, anc, k_min);
+        GGML_ASSERT(ggml_is_swa_br(t));
+        GGML_ASSERT(!ggml_get_swa_br_uniform(t));
+
+        int64_t got_act = 0, got_swa = 0, got_hd = -1, got_qs = -1;
+        ggml_get_swa_br_params(t, &got_act, &got_swa, &got_hd, &got_qs);
+        GGML_ASSERT(got_act == n_act && got_swa == n_swa && got_hd == ring_head && got_qs == q_shift_0);
+
+        int32_t  got_n = 0;
+        uint16_t got_anc[16] = {};
+        uint8_t  got_km[16]  = {};
+        GGML_ASSERT(ggml_get_swa_br_tree(t, &got_n, got_anc, got_km));
+        GGML_ASSERT(got_n == n_tree);
+        for (int32_t u = 0; u < n_tree; ++u) {
+            GGML_ASSERT(got_anc[u] == anc[u] && got_km[u] == k_min[u]);
+        }
+
+        ggml_materialize_swa_br_f16_host(t);
+        GGML_ASSERT(!ggml_is_swa_br(t));
+        GGML_ASSERT(!ggml_get_swa_br_tree(t, nullptr, nullptr, nullptr));
+
+        const uint16_t * data = static_cast<const uint16_t *>(t->data);
+        for (int64_t r = 0; r < n_tree; ++r) {
+            for (int64_t c = 0; c < n_kv; ++c) {
+                const int64_t k_log = (c - ring_head + n_kv) % n_kv;
+                const bool keep = k_log < n_act &&
+                                  k_log >= k_lo + (int64_t) k_min[r] &&
+                                  (k_log < n_hist || (((anc[r] >> (k_log - n_hist)) & 1u) != 0u));
+                GGML_ASSERT(data[r * n_kv + c] == (keep ? 0x0000 : 0xFC00));
+            }
+        }
+    }
+
+    const char * env_causal = std::getenv("LLAMA_CAUSAL_BR_SKIP_MASK");
+    const char * env_swa    = std::getenv("LLAMA_SWA_BR_SKIP_MASK");
+    const bool causal_skip_enabled = !env_causal || std::atoi(env_causal) != 0;
+    const bool swa_skip_enabled    = !env_swa    || std::atoi(env_swa)    != 0;
+
+    std::unique_ptr<llama_model> model(llama_model_create(LLM_ARCH_LLAMA, llama_model_default_params()));
+    init_model(*model, 2);
+
+    // 3. seq_commit_tree + set_input_attn_mask parity: global cache (primary win and root-only win)
+    {
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+
+        GGML_ASSERT(insert_kv_tokens(kv, 0, 0, 4) == 0);
+        const std::vector<llama_pos> pos_t1 = { 4, 5, 5, 6, 6 };
+        const std::vector<uint16_t>  anc_t1 = { 0x01, 0x03, 0x05, 0x0B, 0x15 };
+        const auto tree_cells = insert_tree_tokens(kv, 0, pos_t1, anc_t1);
+        GGML_ASSERT(tree_cells == std::vector<uint32_t>({ 4, 5, 6, 7, 8 }));
+
+        // Verify set_input_attn_mask fast path matches CPU fallback bit-for-bit
+        {
+            const std::vector<std::vector<llama_seq_id>> seqs(5, { 0 });
+            llama_ubatch ub_t1 = make_test_ubatch(seqs, pos_t1);
+            const_cast<llama_ubatch::data_t *>(ub_t1.data.get())->tree_anc_mask = anc_t1;
+
+            ggml_context_ptr c_f16, c_f32;
+            ggml_backend_buffer_ptr b_f16, b_f32;
+            llm_attn_mask m_f16 = make_mask(GGML_TYPE_F16, 16, 5, c_f16, b_f16);
+            llm_attn_mask m_f32 = make_mask(GGML_TYPE_F32, 16, 5, c_f32, b_f32);
+            kv.set_input_attn_mask(m_f16, &ub_t1, true);
+            kv.set_input_attn_mask(m_f32, &ub_t1, true);
+            if (causal_skip_enabled) {
+                GGML_ASSERT(ggml_is_causal_br(m_f16.raw));
+                GGML_ASSERT(ggml_get_causal_br_tree(m_f16.raw, nullptr, nullptr));
+            }
+            ggml_materialize_causal_br_f16_host(m_f16.raw);
+            const uint16_t * p16 = static_cast<const uint16_t *>(m_f16.raw->data);
+            const float    * p32 = static_cast<const float *>(m_f32.raw->data);
+            for (int64_t i = 0; i < 5 * 16; ++i) {
+                const uint16_t exp16 = std::isinf(p32[i]) ? 0xFC00 : 0x0000;
+                GGML_ASSERT(p16[i] == exp16);
+            }
+        }
+
+        stamp_kv_cells(kv, { 0, 1, 2, 3, 4, 5, 6, 7, 8 }, 91u);
+
+        llama_kv_cache kv_expected(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 32, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(insert_kv_tokens(kv_expected, 0, 0, 7) == 0);
+        // Expected physical data matches winning cells {0,1,2,3, 4,5,7} stamped with seed 91u at those cell indices:
+        ggml_context_ptr ctx_tmp(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+        llama_kv_cache::slot_info si_full = {};
+        const uint32_t src_win[7] = { 0, 1, 2, 3, 4, 5, 7 };
+        std::vector<uint8_t> exp_k_bytes[2], exp_v_bytes[2];
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor * kv_k = kv.get_k(ctx_tmp.get(), il, kv.get_size(), si_full)->view_src;
+            ggml_tensor * kv_v = kv.get_v(ctx_tmp.get(), il, kv.get_size(), si_full)->view_src;
+            const size_t rk = (size_t) kv_k->nb[1];
+            const size_t rv = (size_t) kv_v->nb[1];
+            exp_k_bytes[il].resize(7 * rk);
+            exp_v_bytes[il].resize(7 * rv);
+            for (int c = 0; c < 7; ++c) {
+                ggml_backend_tensor_get(kv_k, exp_k_bytes[il].data() + (size_t) c * rk, (size_t) src_win[c] * rk, rk);
+                ggml_backend_tensor_get(kv_v, exp_v_bytes[il].data() + (size_t) c * rv, (size_t) src_win[c] * rv, rv);
+            }
+        }
+
+        const int32_t win_1[3] = { 0, 1, 3 };
+        GGML_ASSERT(kv.seq_commit_tree(0, 4, 5, win_1, 3));
+        const auto & cells = kv.get_cells(0);
+        for (uint32_t c = 0; c < 7; ++c) {
+            GGML_ASSERT(!cells.is_empty(c) && cells.seq_count(c) == 1 && cells.seq_has(c, 0));
+            GGML_ASSERT(cells.pos_get(c) == (llama_pos) c);
+        }
+        GGML_ASSERT(cells.is_empty(7) && cells.is_empty(8));
+        GGML_ASSERT(kv.get_cells(0).get_used() == 7);
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor * kv_k = kv.get_k(ctx_tmp.get(), il, kv.get_size(), si_full)->view_src;
+            ggml_tensor * kv_v = kv.get_v(ctx_tmp.get(), il, kv.get_size(), si_full)->view_src;
+            const size_t rk = (size_t) kv_k->nb[1];
+            const size_t rv = (size_t) kv_v->nb[1];
+            std::vector<uint8_t> got_k(7 * rk), got_v(7 * rv);
+            ggml_backend_tensor_get(kv_k, got_k.data(), 0, 7 * rk);
+            ggml_backend_tensor_get(kv_v, got_v.data(), 0, 7 * rv);
+            GGML_ASSERT(got_k == exp_k_bytes[il]);
+            GGML_ASSERT(got_v == exp_v_bytes[il]);
+        }
+
+        // Next allocation reuses freed cell 7 (root-only win [0] keeps root and frees rest)
+        const std::vector<llama_pos> pos_t2 = { 7, 8, 8, 9 };
+        const std::vector<uint16_t>  anc_t2 = { 0x01, 0x03, 0x05, 0x0B };
+        GGML_ASSERT(insert_tree_tokens(kv, 0, pos_t2, anc_t2) == std::vector<uint32_t>({ 7, 8, 9, 10 }));
+        const int32_t win_root[1] = { 0 };
+        GGML_ASSERT(kv.seq_commit_tree(0, 7, 4, win_root, 1));
+        GGML_ASSERT(!cells.is_empty(7) && cells.pos_get(7) == 7);
+        GGML_ASSERT(cells.is_empty(8) && cells.is_empty(9) && cells.is_empty(10));
+        GGML_ASSERT(insert_kv_tokens(kv, 0, 8, 1) == 8);
+    }
+
+    // 4. Wrapped SWA ring non-primary win [0, 2, 4] + cross-wrap move + follow-up SWA tree fast path
+    {
+        llama_kv_cache kv_swa(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 8, LLAMA_SWA_TYPE_STANDARD, nullptr, nullptr, nullptr, nullptr);
+
+        GGML_ASSERT(insert_kv_tokens(kv_swa, 0, 0, 16) == 0);
+        GGML_ASSERT(insert_kv_tokens(kv_swa, 0, 16, 6) == 0);
+        GGML_ASSERT(insert_kv_tokens(kv_swa, 0, 22, 8) == 6); // head = 14, cells [14,15,0..13] hold pos 14..29
+
+        const std::vector<llama_pos> pos_t1 = { 30, 31, 31, 32, 32 };
+        const std::vector<uint16_t>  anc_t1 = { 0x01, 0x03, 0x05, 0x0B, 0x15 };
+        // Evicts SWA-expired pos 14..18 -> inserts at cells {14, 15, 0, 1, 2} wrapping around cell 15 -> 0
+        const auto c_t1 = insert_tree_tokens(kv_swa, 0, pos_t1, anc_t1);
+        GGML_ASSERT(c_t1 == std::vector<uint32_t>({ 14, 15, 0, 1, 2 }));
+
+        {
+            const std::vector<std::vector<llama_seq_id>> seqs(5, { 0 });
+            llama_ubatch ub_t1 = make_test_ubatch(seqs, pos_t1);
+            const_cast<llama_ubatch::data_t *>(ub_t1.data.get())->tree_anc_mask = anc_t1;
+            ggml_context_ptr c_f16, c_f32;
+            ggml_backend_buffer_ptr b_f16, b_f32;
+            llm_attn_mask m_f16 = make_mask(GGML_TYPE_F16, 16, 5, c_f16, b_f16);
+            llm_attn_mask m_f32 = make_mask(GGML_TYPE_F32, 16, 5, c_f32, b_f32);
+            kv_swa.set_input_attn_mask(m_f16, &ub_t1, true);
+            kv_swa.set_input_attn_mask(m_f32, &ub_t1, true);
+            if (swa_skip_enabled) {
+                GGML_ASSERT(ggml_is_swa_br(m_f16.raw));
+                GGML_ASSERT(ggml_get_swa_br_tree(m_f16.raw, nullptr, nullptr, nullptr));
+            }
+            ggml_materialize_swa_br_f16_host(m_f16.raw);
+            const uint16_t * p16 = static_cast<const uint16_t *>(m_f16.raw->data);
+            const float    * p32 = static_cast<const float *>(m_f32.raw->data);
+            for (int64_t i = 0; i < 5 * 16; ++i) {
+                const uint16_t exp16 = std::isinf(p32[i]) ? 0xFC00 : 0x0000;
+                GGML_ASSERT(p16[i] == exp16);
+            }
+        }
+
+        stamp_kv_cells(kv_swa, { 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 0, 1, 2 }, 137u);
+        ggml_context_ptr ctx_tmp(ggml_init({ 8 * ggml_tensor_overhead(), nullptr, true }));
+        llama_kv_cache::slot_info si_full = {};
+        const uint32_t win_src_cells[3] = { 14, 0, 2 };
+        const uint32_t win_dst_cells[3] = { 14, 15, 0 };
+        std::vector<uint8_t> exp_k[2], exp_v[2];
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor * kv_k = kv_swa.get_k(ctx_tmp.get(), il, kv_swa.get_size(), si_full)->view_src;
+            ggml_tensor * kv_v = kv_swa.get_v(ctx_tmp.get(), il, kv_swa.get_size(), si_full)->view_src;
+            const size_t rk = (size_t) kv_k->nb[1];
+            const size_t rv = (size_t) kv_v->nb[1];
+            exp_k[il].resize(3 * rk);
+            exp_v[il].resize(3 * rv);
+            for (int c = 0; c < 3; ++c) {
+                ggml_backend_tensor_get(kv_k, exp_k[il].data() + (size_t) c * rk, (size_t) win_src_cells[c] * rk, rk);
+                ggml_backend_tensor_get(kv_v, exp_v[il].data() + (size_t) c * rv, (size_t) win_src_cells[c] * rv, rv);
+            }
+        }
+
+        const int32_t win_2[3] = { 0, 2, 4 };
+        GGML_ASSERT(kv_swa.seq_commit_tree(0, 30, 5, win_2, 3));
+        const auto & swa_cells = kv_swa.get_cells(0);
+        for (int k = 0; k < 3; ++k) {
+            const uint32_t c = win_dst_cells[k];
+            GGML_ASSERT(!swa_cells.is_empty(c) && swa_cells.seq_count(c) == 1 && swa_cells.seq_has(c, 0));
+            GGML_ASSERT(swa_cells.pos_get(c) == 30 + k);
+        }
+        GGML_ASSERT(swa_cells.is_empty(1) && swa_cells.is_empty(2));
+        for (int il = 0; il < 2; ++il) {
+            ggml_tensor * kv_k = kv_swa.get_k(ctx_tmp.get(), il, kv_swa.get_size(), si_full)->view_src;
+            ggml_tensor * kv_v = kv_swa.get_v(ctx_tmp.get(), il, kv_swa.get_size(), si_full)->view_src;
+            const size_t rk = (size_t) kv_k->nb[1];
+            const size_t rv = (size_t) kv_v->nb[1];
+            for (int c = 0; c < 3; ++c) {
+                std::vector<uint8_t> gk(rk), gv(rv);
+                ggml_backend_tensor_get(kv_k, gk.data(), (size_t) win_dst_cells[c] * rk, rk);
+                ggml_backend_tensor_get(kv_v, gv.data(), (size_t) win_dst_cells[c] * rv, rv);
+                GGML_ASSERT(std::memcmp(gk.data(), exp_k[il].data() + (size_t) c * rk, rk) == 0);
+                GGML_ASSERT(std::memcmp(gv.data(), exp_v[il].data() + (size_t) c * rv, rv) == 0);
+            }
+        }
+
+        // Follow-up tree decode hits wrapped SWA tree fast path with k_min > 0
+        const std::vector<llama_pos> pos_t2 = { 33, 34, 34 };
+        const std::vector<uint16_t>  anc_t2 = { 0x01, 0x03, 0x05 };
+        GGML_ASSERT(insert_tree_tokens(kv_swa, 0, pos_t2, anc_t2) == std::vector<uint32_t>({ 1, 2, 3 }));
+        const std::vector<std::vector<llama_seq_id>> seqs2(3, { 0 });
+        llama_ubatch ub_t2 = make_test_ubatch(seqs2, pos_t2);
+        const_cast<llama_ubatch::data_t *>(ub_t2.data.get())->tree_anc_mask = anc_t2;
+        ggml_context_ptr c_f16, c_f32;
+        ggml_backend_buffer_ptr b_f16, b_f32;
+        llm_attn_mask m_f16 = make_mask(GGML_TYPE_F16, 16, 3, c_f16, b_f16);
+        llm_attn_mask m_f32 = make_mask(GGML_TYPE_F32, 16, 3, c_f32, b_f32);
+        kv_swa.set_input_attn_mask(m_f16, &ub_t2, true);
+        kv_swa.set_input_attn_mask(m_f32, &ub_t2, true);
+        if (swa_skip_enabled) {
+            GGML_ASSERT(ggml_is_swa_br(m_f16.raw));
+            uint8_t km[16] = {};
+            GGML_ASSERT(ggml_get_swa_br_tree(m_f16.raw, nullptr, nullptr, km));
+            GGML_ASSERT(km[0] == 0 && km[1] == 1 && km[2] == 1);
+        }
+        ggml_materialize_swa_br_f16_host(m_f16.raw);
+        const uint16_t * p16 = static_cast<const uint16_t *>(m_f16.raw->data);
+        const float    * p32 = static_cast<const float *>(m_f32.raw->data);
+        for (int64_t i = 0; i < 3 * 16; ++i) {
+            const uint16_t exp16 = std::isinf(p32[i]) ? 0xFC00 : 0x0000;
+            GGML_ASSERT(p16[i] == exp16);
+        }
+    }
+
+    // 5. Invalid arg and unsupported-config rejection for seq_commit_tree
+    {
+        const int32_t win0[2] = { 0, 1 };
+        GGML_ASSERT(!llama_memory_seq_commit_tree(nullptr, 0, 0, 2, win0, 2));
+
+        llama_kv_cache kv_vtrans(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                true, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!kv_vtrans.seq_commit_tree(0, 0, 2, win0, 2));
+
+        llama_kv_cache kv_noalloc(*model, true, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 1, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!kv_noalloc.seq_commit_tree(0, 0, 2, win0, 2));
+
+        llama_kv_cache kv_split(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, false, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        GGML_ASSERT(!kv_split.seq_commit_tree(0, 0, 2, win0, 2));
+
+        llama_kv_cache kv(*model, false, model->hparams, GGML_TYPE_F16, GGML_TYPE_F16,
+                false, false, true, 16, 2, 0, LLAMA_SWA_TYPE_NONE, nullptr, nullptr, nullptr, nullptr);
+        insert_tree_tokens(kv, 0, { 0, 1, 1, 2 }, { 0x1, 0x3, 0x5, 0xB });
+        const int32_t bad_root[2] = { 1, 3 };
+        const int32_t bad_ord[2]  = { 0, 0 };
+        GGML_ASSERT(!kv.seq_commit_tree(0, 0, 1, win0, 1));
+        GGML_ASSERT(!kv.seq_commit_tree(0, 0, 17, win0, 2));
+        GGML_ASSERT(!kv.seq_commit_tree(0, 0, 4, bad_root, 2));
+        GGML_ASSERT(!kv.seq_commit_tree(0, 0, 4, bad_ord, 2));
+        GGML_ASSERT(!kv.seq_commit_tree(1, 0, 4, win0, 2));
+        GGML_ASSERT(!kv.seq_commit_tree(0, 1, 4, win0, 2));
+    }
+
+    // 6. End-to-end CPU llama_process single-seq tree decode + commit parity vs clean linear runs
+    {
+        std::unique_ptr<llama_model> lm(create_tiny_cpu_llama_model(32, 64));
+        GGML_ASSERT(lm != nullptr);
+
+        llama_context_params cparams = llama_context_default_params();
+        cparams.n_ctx           = 64;
+        cparams.n_batch         = 16;
+        cparams.n_ubatch        = 16;
+        cparams.n_seq_max       = 1;
+        cparams.kv_unified      = true;
+        cparams.n_threads       = 1;
+        cparams.n_threads_batch = 1;
+
+        llama_context_ptr ctx_ref(llama_init_from_model(lm.get(), cparams));
+        llama_context_ptr ctx_cmp(llama_init_from_model(lm.get(), cparams));
+        GGML_ASSERT(ctx_ref != nullptr && ctx_cmp != nullptr);
+
+        // Prefix: tokens {1, 2, 3} at pos 0..2
+        GGML_ASSERT(decode_seq_tokens(ctx_ref.get(), 0, 0, { 1, 2, 3 }, false));
+        GGML_ASSERT(decode_seq_tokens(ctx_cmp.get(), 0, 0, { 1, 2, 3 }, false));
+
+        // Linear reference evaluates winning path {4 (pos 3), 6 (pos 4), 8 (pos 5)}
+        GGML_ASSERT(decode_seq_tokens(ctx_ref.get(), 0, 3, { 4, 6, 8 }, true));
+
+        // Single-seq tree verify evaluates 5 nodes: {4@3, 5@4, 6@4, 7@5, 8@5}, winning {0, 2, 4} -> {4, 6, 8}
+        {
+            const llama_token toks[5] = { 4, 5, 6, 7, 8 };
+            const llama_pos   poss[5] = { 3, 4, 4, 5, 5 };
+            const uint16_t    ancs[5] = { 0x01, 0x03, 0x05, 0x0B, 0x15 };
+            llama_batch_ext_ptr batch(llama_batch_ext_init(ctx_cmp.get()));
+            for (int i = 0; i < 5; ++i) {
+                const int32_t idx = llama_batch_ext_add_token(batch.get(), 0, toks[i]);
+                GGML_ASSERT(idx >= 0);
+                GGML_ASSERT(llama_batch_ext_set_pos(batch.get(), idx, &poss[i]));
+                GGML_ASSERT(llama_batch_ext_set_tree_anc_mask(batch.get(), idx, ancs[i]));
+                GGML_ASSERT(llama_batch_ext_set_output_logits(batch.get(), idx, true));
+            }
+            GGML_ASSERT(llama_process(ctx_cmp.get(), LLAMA_PROCESS_TYPE_DECODE, batch.get()) == 0);
+
+            const float * l_ref = llama_get_logits_ith(ctx_ref.get(), 2);
+            const float * l_cmp = llama_get_logits_ith(ctx_cmp.get(), 4);
+            GGML_ASSERT(l_ref != nullptr && l_cmp != nullptr);
+            for (int32_t v = 0; v < 32; ++v) {
+                GGML_ASSERT(!std::isnan(l_cmp[v]) && std::fabs(l_ref[v] - l_cmp[v]) <= 1e-5f);
+            }
+
+            const int32_t win[3] = { 0, 2, 4 };
+            GGML_ASSERT(llama_memory_seq_commit_tree(llama_get_memory(ctx_cmp.get()), 0, 3, 5, win, 3));
+        }
+
+        // Follow-up token at pos 6 verifies committed KV cells preserve exact linear logits
+        GGML_ASSERT(decode_seq_tokens(ctx_ref.get(), 0, 6, { 9 }, true));
+        GGML_ASSERT(decode_seq_tokens(ctx_cmp.get(), 0, 6, { 9 }, true));
+        {
+            const float * l_ref = llama_get_logits_ith(ctx_ref.get(), 0);
+            const float * l_cmp = llama_get_logits_ith(ctx_cmp.get(), 0);
+            GGML_ASSERT(l_ref != nullptr && l_cmp != nullptr);
+            for (int32_t v = 0; v < 32; ++v) {
+                GGML_ASSERT(!std::isnan(l_cmp[v]) && std::fabs(l_ref[v] - l_cmp[v]) <= 1e-5f);
+            }
+        }
+    }
+}
+
 int main() {
     for (int bit = 0; bit < 64; ++bit) {
         GGML_ASSERT(ctz64(uint64_t{1} << bit) == bit);
@@ -1190,6 +1632,7 @@ int main() {
     test_br_uniform_flags();
     test_seq_cp_ranges();
     test_seq_compact_range();
+    test_br_tree_flags_and_commit();
 
     llama_backend_free();
     return 0;

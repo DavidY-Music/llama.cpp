@@ -2199,7 +2199,11 @@ static bool ggml_backend_sched_copy_input_tensor(
 
     if (ggml_is_causal_br(input)) {
         const int64_t n_kv_used = ggml_get_causal_br_n_kv(input);
-        if (ggml_get_causal_br_uniform(input)) {
+        int32_t  n_tree       = 0;
+        uint16_t anc_mask[16] = { 0 };
+        if (ggml_get_causal_br_tree(input, &n_tree, anc_mask)) {
+            ggml_set_causal_br_tree(input_cpy, n_kv_used, n_tree, anc_mask);
+        } else if (ggml_get_causal_br_uniform(input)) {
             ggml_set_causal_br_n_kv_uniform(input_cpy, n_kv_used);
         } else {
             ggml_set_causal_br_n_kv(input_cpy, n_kv_used);
@@ -2216,7 +2220,12 @@ static bool ggml_backend_sched_copy_input_tensor(
         int64_t ring_head = 0;
         int64_t q_shift   = 0;
         ggml_get_swa_br_params(input, &n_kv_act, &n_swa, &ring_head, &q_shift);
-        if (ggml_get_swa_br_uniform(input)) {
+        int32_t  n_tree       = 0;
+        uint16_t anc_mask[16] = { 0 };
+        uint8_t  k_min[16]    = { 0 };
+        if (ggml_get_swa_br_tree(input, &n_tree, anc_mask, k_min)) {
+            ggml_set_swa_br_tree(input_cpy, n_kv_act, n_swa, ring_head, q_shift, n_tree, anc_mask, k_min);
+        } else if (ggml_get_swa_br_uniform(input)) {
             ggml_set_swa_br_params_uniform(input_cpy, n_kv_act, n_swa, ring_head, q_shift);
         } else {
             ggml_set_swa_br_params(input_cpy, n_kv_act, n_swa, ring_head, q_shift);

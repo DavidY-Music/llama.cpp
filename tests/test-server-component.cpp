@@ -1613,6 +1613,101 @@ static void test_tree_commit_kv_compaction_flow(testing & t) {
     common_speculative_ptr spec(common_speculative_init(sparams, cparams.n_seq_max));
     t.assert_true("spec initialized", spec != nullptr);
 
+    // T3.1: single-seq target context (n_seq_max == 1) with shared Gemma4-MTP draft still enables tree mode
+    {
+        ggml_backend_dev_t gpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+        auto make_tiny_gemma4 = [gpu_dev](const char * arch, uint32_t n_embd, uint32_t n_embd_out,
+                uint32_t n_layer, uint32_t n_nextn, const std::vector<int8_t> & swa_pat) -> llama_model * {
+            const std::string p = std::string(arch) + ".";
+            gguf_context_ptr meta(gguf_init_empty());
+            gguf_set_val_str(meta.get(), "general.architecture", arch);
+            gguf_set_val_u32(meta.get(), (p + "vocab_size").c_str(), 32);
+            gguf_set_val_u32(meta.get(), (p + "context_length").c_str(), 64);
+            gguf_set_val_u32(meta.get(), (p + "embedding_length").c_str(), n_embd);
+            if (n_embd_out > 0) {
+                gguf_set_val_u32(meta.get(), (p + "embedding_length_out").c_str(), n_embd_out);
+            } else {
+                gguf_set_val_u32(meta.get(), (p + "embedding_length_per_layer_input").c_str(), 0);
+            }
+            gguf_set_val_u32(meta.get(), (p + "feed_forward_length").c_str(), 8);
+            gguf_set_val_u32(meta.get(), (p + "block_count").c_str(), n_layer);
+            if (n_nextn > 0) {
+                gguf_set_val_u32(meta.get(), (p + "nextn_predict_layers").c_str(), n_nextn);
+            }
+            gguf_set_val_u32(meta.get(), (p + "attention.head_count").c_str(), 1);
+            gguf_set_val_u32(meta.get(), (p + "attention.head_count_kv").c_str(), 1);
+            gguf_set_val_u32(meta.get(), (p + "attention.key_length").c_str(), 4);
+            gguf_set_val_u32(meta.get(), (p + "attention.value_length").c_str(), 4);
+            gguf_set_val_u32(meta.get(), (p + "attention.key_length_swa").c_str(), 4);
+            gguf_set_val_u32(meta.get(), (p + "attention.value_length_swa").c_str(), 4);
+            gguf_set_val_u32(meta.get(), (p + "attention.sliding_window").c_str(), 8);
+            gguf_set_arr_data(meta.get(), (p + "attention.sliding_window_pattern").c_str(),
+                    GGUF_TYPE_BOOL, swa_pat.data(), swa_pat.size());
+            gguf_set_val_f32(meta.get(), (p + "attention.layer_norm_rms_epsilon").c_str(), 1e-5f);
+            gguf_set_val_str(meta.get(), "tokenizer.ggml.model", "test");
+            std::vector<std::string> tok_strs(32);
+            std::vector<const char *> tok_ptrs(32);
+            std::vector<float> tok_scores(32, 0.0f);
+            for (uint32_t i = 0; i < 32; ++i) {
+                tok_strs[i] = "tok_" + std::to_string(i);
+                tok_ptrs[i] = tok_strs[i].c_str();
+            }
+            gguf_set_arr_str(meta.get(), "tokenizer.ggml.tokens", tok_ptrs.data(), tok_ptrs.size());
+            gguf_set_arr_data(meta.get(), "tokenizer.ggml.scores", GGUF_TYPE_FLOAT32, tok_scores.data(), tok_scores.size());
+
+            auto set_weights = [](ggml_tensor * tensor, void *) {
+                const size_t n = (size_t) ggml_nelements(tensor);
+                std::vector<float> vals(n);
+                const bool is_norm = std::string(tensor->name).find("norm") != std::string::npos ||
+                                     std::string(tensor->name).find("scale") != std::string::npos ||
+                                     std::string(tensor->name).find("rope_freqs") != std::string::npos;
+                for (size_t i = 0; i < n; ++i) {
+                    vals[i] = is_norm ? 1.0f : 0.1f * std::sin((float) (i + 1u) * 0.31f);
+                }
+                ggml_backend_tensor_set(tensor, vals.data(), 0, ggml_nbytes(tensor));
+            };
+
+            llama_model_params mparams = llama_model_default_params();
+            ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+            ggml_backend_dev_t devs_gpu[] = { gpu_dev, nullptr };
+            ggml_backend_dev_t devs_cpu[] = { cpu_dev, nullptr };
+            if (gpu_dev != nullptr) {
+                mparams.n_gpu_layers = 99;
+                mparams.devices = devs_gpu;
+            } else {
+                mparams.n_gpu_layers = 0;
+                mparams.devices = cpu_dev ? devs_cpu : devs_cpu + 1;
+            }
+            return llama_model_init_from_user(meta.get(), set_weights, nullptr, mparams);
+        };
+
+        llama_model_ptr m_tgt_g4(make_tiny_gemma4("gemma4", 8, 0, 2, 0, { 1, 0 }));
+        llama_model_ptr m_dft_g4(make_tiny_gemma4("gemma4-assistant", 4, 8, 1, 1, { 1 }));
+        t.assert_true("single-seq gemma4 models initialized", m_tgt_g4 != nullptr && m_dft_g4 != nullptr);
+
+        llama_context_params cparams_s1 = cparams;
+        cparams_s1.n_seq_max = 1;
+        cparams_s1.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        llama_context_ptr ctx_tgt_s1(llama_init_from_model(m_tgt_g4.get(), cparams_s1));
+        llama_context_params cparams_dft_s1 = cparams_s1;
+        cparams_dft_s1.ctx_type  = LLAMA_CONTEXT_TYPE_MTP;
+        cparams_dft_s1.ctx_other = ctx_tgt_s1.get();
+        cparams_dft_s1.flash_attn_type = LLAMA_FLASH_ATTN_TYPE_DISABLED;
+        llama_context_ptr ctx_dft_s1(llama_init_from_model(m_dft_g4.get(), cparams_dft_s1));
+        t.assert_true("single-seq contexts initialized", ctx_tgt_s1 != nullptr && ctx_dft_s1 != nullptr);
+
+        common_params_speculative sparams_s1 = sparams;
+        sparams_s1.draft.ctx_tgt = ctx_tgt_s1.get();
+        sparams_s1.draft.ctx_dft = ctx_dft_s1.get();
+        common_speculative_ptr spec_s1(common_speculative_init(sparams_s1, 1));
+        t.assert_true("single-seq spec initialized", spec_s1 != nullptr);
+        if (gpu_dev != nullptr) {
+            t.assert_true("single-seq n_seq_max=1 enables tree MTP", common_speculative_is_tree_enabled(spec_s1.get()));
+        } else {
+            t.assert_true("CPU fallback lacks events so tree MTP stays disabled", !common_speculative_is_tree_enabled(spec_s1.get()));
+        }
+    }
+
     // Build a 2-branch draft tree where non-primary branch 1 has accepted path
     common_speculative_tree tree;
     const auto eval_fn = [](const std::vector<int32_t> & frontier, int32_t step,
