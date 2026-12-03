@@ -131,25 +131,30 @@ static float b70_t_dft(int32_t w, float ctx) {
     static constexpr float row1[4] = { 1.482f, 1.849f, 1.986f, 2.524f };
     static constexpr float row2[4] = { 1.537f, 1.933f, 2.081f, 2.661f };
     static constexpr float row3[4] = { 1.568f, 2.024f, 2.195f, 2.863f };
+    static constexpr float row4[4] = { 1.610f, 2.100f, 2.280f, 2.980f };
     if (w <= 1) {
         return b70_interp(ctx, row1);
     }
     if (w == 2) {
         return b70_interp(ctx, row2);
     }
-    return b70_interp(ctx, row3);
+    if (w == 3) {
+        return b70_interp(ctx, row3);
+    }
+    return b70_interp(ctx, row4);
 }
 
 static float b70_slope_1_6(float ctx) {
-    static constexpr float vals[4] = { 0.78f, 1.12f, 1.24f, 1.72f };
+    static constexpr float vals[4] = { 0.72f, 1.28f, 1.44f, 2.00f };
     return b70_interp(ctx, vals);
 }
 
 static float b70_t_tgt_n(int32_t n, float ctx) {
-    static constexpr float n1_vals[4]     = { 41.40f, 46.20f, 47.65f, 53.65f };
-    static constexpr float cliff_vals[4]  = { 1.35f,  3.10f,  3.60f,  6.70f  };
-    static constexpr float step78_vals[4] = { 0.30f,  0.45f,  0.55f,  0.85f  };
-    static constexpr float step89_vals[4] = { 2.7f,   3.3f,   5.5f,   10.5f  };
+    static constexpr float n1_vals[4]     = { 40.90f, 45.60f, 47.00f, 53.00f };
+    static constexpr float cliff_vals[4]  = { 0.15f,  3.10f,  3.90f,  6.70f  };
+    static constexpr float step78_vals[4] = { 0.00f,  0.40f,  0.55f,  0.85f  };
+    static constexpr float step89_vals[4] = { 2.70f,  4.30f,  5.50f,  8.50f  };
+    static constexpr float slope9_vals[4] = { 0.48f,  0.65f,  0.75f,  1.05f  };
     const float n1 = b70_interp(ctx, n1_vals);
     const float s  = b70_slope_1_6(ctx);
     if (n <= 6) {
@@ -158,14 +163,14 @@ static float b70_t_tgt_n(int32_t n, float ctx) {
     const float n6    = n1 + 5.0f * s;
     const float cliff = b70_interp(ctx, cliff_vals);
     if (n == 7) {
-        return n6 + cliff + 0.25f;
+        return n6 + cliff + 0.15f;
     }
     const float t8 = n6 + cliff + b70_interp(ctx, step78_vals);
     if (n <= 8) {
         return t8;
     }
     const float step_8_9 = b70_interp(ctx, step89_vals);
-    const float slope_9  = std::max(0.24f, s * 0.35f);
+    const float slope_9  = b70_interp(ctx, slope9_vals);
     return t8 + step_8_9 + (float) (n - 9) * slope_9;
 }
 
@@ -183,7 +188,9 @@ static float b70_depth_discount(int32_t d_1idx, bool is_greedy) {
     if (d_1idx <= 7) {
         return base;
     }
-    return std::max(0.25f, base * std::pow(0.93f, (float) std::min<int32_t>(d_1idx - 7, 8)));
+    const float decay = is_greedy ? 0.96f : 0.88f;
+    const float floor = is_greedy ? 0.70f : 0.18f;
+    return std::max(floor, base * std::pow(decay, (float) std::min<int32_t>(d_1idx - 7, 10)));
 }
 
 static float b70_v_dt_cont(int32_t drafted, float exp_nodes_cont, float ctx) {
@@ -2731,8 +2738,9 @@ struct common_speculative_impl_draft_mtp : public common_speculative_impl {
         tree->n_dft_steps   = 0;
         tree->probabilistic = false;
 
+        const bool is_greedy_dp = std::isfinite(dp.temp) && dp.temp <= 0.0f;
         int32_t max_draft = tree_n_max;
-        if (tree_verify_max > 8) {
+        if (!is_greedy_dp && tree_verify_max > 8) {
             int32_t eff_verify_max = tree_verify_max;
             if (dp.pos0 >= 49152) {
                 eff_verify_max = 8;
@@ -5145,7 +5153,8 @@ bool common_speculative_build_tree_probabilistic(
             const float dft_step_cost = t22c_active ? b70_t_dft((int32_t) n_sel, ctx) : 0.0f;
 
             if (sub_c && drafted == 5) {
-                const int32_t h_tail = (n_sel == 1) ? std::min<int32_t>(rem_slots, 4) : 1;
+                // Sub-C2 handles n>=9 at drafted=7; keep Sub-C scoped to crossing v=8
+                const int32_t h_tail = (n_sel == 1) ? std::min<int32_t>(rem_slots, 2) : 1;
                 float ev_tail = ev_step_1;
                 if (n_sel == 1 && h_tail > 1) {
                     const int32_t u0 = eval_nodes[0];
