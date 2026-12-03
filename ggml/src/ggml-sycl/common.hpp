@@ -249,7 +249,7 @@ typedef sycl::float2 dfloat2;
 #endif // GGML_SYCL_SUPPORT_XMX && __INTEL_LLVM_COMPILER
 
 // default of the most columns the XMX mul_mat_vec_q handles (GGML_SYCL_XMX_MAX_COLS), wider batches use other kernels
-#define GGML_SYCL_XMX_MAX_COLS_DEFAULT 80
+#define GGML_SYCL_XMX_MAX_COLS_DEFAULT 160
 
 // most columns the fused gate and up XMX kernel is built for, GGML_SYCL_XMX_GLU_MAX_COLS can only lower this limit
 #define GGML_SYCL_XMX_GLU_MAX_COLS 16
@@ -595,7 +595,7 @@ struct ggml_backend_sycl_context {
     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
 
     static constexpr size_t SYCL_SRC1_F16_CACHE_MAX_BYTES  = 32ULL * 1024 * 1024; // 32 MiB
-    static constexpr size_t SYCL_SRC1_Q8_1_CACHE_MAX_BYTES =  2ULL * 1024 * 1024; // 2 MiB
+    static constexpr size_t SYCL_SRC1_Q8_1_CACHE_MAX_BYTES =  4ULL * 1024 * 1024; // 4 MiB
     static constexpr size_t SYCL_DNNL_MATMUL_CACHE_MAX_ENTRIES = 512;
 
     struct src1_f16_cache_t {

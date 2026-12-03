@@ -149,7 +149,7 @@ static float b70_t_tgt_n(int32_t n, float ctx) {
     static constexpr float n1_vals[4]     = { 41.40f, 46.20f, 47.65f, 53.65f };
     static constexpr float cliff_vals[4]  = { 1.35f,  3.10f,  3.60f,  6.70f  };
     static constexpr float step78_vals[4] = { 0.30f,  0.45f,  0.55f,  0.85f  };
-    static constexpr float step89_vals[4] = { 2.5f,   3.2f,   5.5f,   10.5f  };
+    static constexpr float step89_vals[4] = { 2.7f,   3.3f,   5.5f,   10.5f  };
     const float n1 = b70_interp(ctx, n1_vals);
     const float s  = b70_slope_1_6(ctx);
     if (n <= 6) {
@@ -165,7 +165,7 @@ static float b70_t_tgt_n(int32_t n, float ctx) {
         return t8;
     }
     const float step_8_9 = b70_interp(ctx, step89_vals);
-    const float slope_9  = std::max(0.25f, s * 0.90f);
+    const float slope_9  = std::max(0.24f, s * 0.35f);
     return t8 + step_8_9 + (float) (n - 9) * slope_9;
 }
 
@@ -4768,15 +4768,19 @@ bool common_speculative_build_tree(
             float       cum_p;
             int32_t     rank_in_parent;
         };
-        const bool t22c_active = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 4096);
-        const bool is_greedy   = t22c_active && (ev_params->req_temp <= 0.0f);
-        const bool sub_c       = t22c_active && (max_draft > 5);
-        const bool sub_b       = t22c_active && !is_greedy;
-        const float ctx        = t22c_active ? (float) ev_params->ctx_pos : 0.0f;
-        const float tps        = t22c_active ? b70_tps_est(ctx, is_greedy) : 0.0f;
+        const bool t22c_active  = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 4096);
+        const bool sub_c2       = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 0 && max_draft > 7);
+        const bool is_greedy_ev = (ev_params != nullptr && ev_params->req_temp <= 0.0f);
+        const bool is_greedy    = t22c_active && is_greedy_ev;
+        const bool sub_c        = t22c_active && (max_draft > 5);
+        const bool sub_b        = t22c_active && !is_greedy;
+        const float ctx         = t22c_active ? (float) ev_params->ctx_pos : 0.0f;
+        const float tps         = t22c_active ? b70_tps_est(ctx, is_greedy) : 0.0f;
+        const float ctx_c2      = sub_c2 ? std::max(4096.0f, (float) ev_params->ctx_pos) : 0.0f;
+        const float tps_c2      = sub_c2 ? b70_tps_est(ctx_c2, is_greedy_ev) : 0.0f;
 
         auto node_cal_p = [&](int32_t u) -> float {
-            return nodes[u].cum_p * b70_depth_discount(nodes[u].depth + 1, is_greedy);
+            return nodes[u].cum_p * b70_depth_discount(nodes[u].depth + 1, is_greedy_ev);
         };
 
         int32_t n_leaves = 1;
@@ -4785,19 +4789,19 @@ bool common_speculative_build_tree(
             const int32_t drafted   = (int32_t) nodes.size() - 1;
             const int32_t rem_slots = max_draft - drafted;
 
-            if ((sub_b && drafted >= 1) || (sub_c && drafted == 5)) {
+            if ((sub_b && drafted >= 1) || (sub_c && drafted == 5) || (sub_c2 && drafted == 7)) {
                 std::vector<int32_t> ranked_f = frontier;
                 std::stable_sort(ranked_f.begin(), ranked_f.end(), [&](int32_t a, int32_t b) {
                     return node_cal_p(a) > node_cal_p(b);
                 });
                 const size_t n_sel      = std::min<size_t>(ranked_f.size(), (size_t) rem_slots);
-                const float  r_step_est = is_greedy ? 0.90f : 0.72f;
-                const float  r_cont     = is_greedy ? 0.88f : 0.68f;
+                const float  r_step_est = is_greedy_ev ? 0.90f : 0.72f;
+                const float  r_cont     = is_greedy_ev ? 0.88f : 0.68f;
                 float ev_step_1 = 0.0f;
                 for (size_t k = 0; k < n_sel; ++k) {
                     ev_step_1 += node_cal_p(ranked_f[k]) * r_step_est;
                 }
-                const float step_dft_cost = b70_t_dft((int32_t) frontier.size(), ctx);
+                const float step_dft_cost = t22c_active ? b70_t_dft((int32_t) frontier.size(), ctx) : 0.0f;
 
                 if (sub_c && drafted == 5) {
                     const float ev_tail_2 = ev_step_1 + (n_sel == 1 && rem_slots >= 2
@@ -4805,6 +4809,41 @@ bool common_speculative_build_tree(
                     const int32_t target_v_pre = (n_sel == 1) ? 8 : std::max<int32_t>(8, 6 + (int32_t) n_sel);
                     const float cliff_dt = b70_t_tgt_n(target_v_pre, ctx) - b70_t_tgt_n(6, ctx);
                     if (ev_tail_2 < tps * (step_dft_cost + cliff_dt)) {
+                        break;
+                    }
+                }
+
+                if (sub_c2 && drafted == 7) {
+                    bool any_c2 = false;
+                    for (size_t j = 0; j < n_sel; ++j) {
+                        if (nodes[ranked_f[j]].cum_p >= 0.50f) {
+                            any_c2 = true;
+                            break;
+                        }
+                    }
+                    if (!any_c2) {
+                        break;
+                    }
+                    const int32_t max_steps = std::min<int32_t>(rem_slots, 4);
+                    float ev_tail_c2 = 0.0f;
+                    int32_t rem_k = rem_slots;
+                    int32_t est_dft_steps = 0;
+                    const float streak_base = 0.85f;
+                    const float r_c2        = 0.72f;
+                    float step_scale = streak_base;
+                    for (int32_t k = 0; k < max_steps && rem_k > 0; ++k) {
+                        const int32_t take = std::min<int32_t>((int32_t) n_sel, rem_k);
+                        for (int32_t j = 0; j < take; ++j) {
+                            ev_tail_c2 += nodes[ranked_f[j]].cum_p * step_scale;
+                        }
+                        rem_k -= take;
+                        est_dft_steps++;
+                        step_scale *= r_c2;
+                    }
+                    const int32_t target_v_c2 = 8 + (rem_slots - rem_k);
+                    const float   hurdle_c2   = tps_c2 * ((float) est_dft_steps * b70_t_dft((int32_t) n_sel, ctx_c2)
+                        + (b70_t_tgt_n(target_v_c2, ctx_c2) - b70_t_tgt_n(8, ctx_c2)));
+                    if (ev_tail_c2 < hurdle_c2) {
                         break;
                     }
                 }
@@ -4901,6 +4940,23 @@ bool common_speculative_build_tree(
                     }
                 }
             }
+            if (!cliff_post_capped && sub_c2 && drafted < 7 && drafted + (int32_t) feasible.size() >= 8) {
+                const int32_t pre_cliff_cnt_c2 = 7 - drafted;
+                float ev_post_c2 = 0.0f;
+                for (size_t i = (size_t) pre_cliff_cnt_c2; i < feasible.size(); ++i) {
+                    const int32_t u = feasible[i].parent_idx;
+                    ev_post_c2 += feasible[i].cum_p * b70_depth_discount(nodes[u].depth + 1, is_greedy_ev);
+                }
+                const int32_t target_v_c2        = 1 + drafted + (int32_t) feasible.size();
+                const float   actual_cliff_dt_c2 = b70_t_tgt_n(target_v_c2, ctx_c2) - b70_t_tgt_n(8, ctx_c2);
+                if (ev_post_c2 < tps_c2 * actual_cliff_dt_c2) {
+                    feasible.resize((size_t) pre_cliff_cnt_c2);
+                    cliff_post_capped = true;
+                    if (feasible.empty()) {
+                        break;
+                    }
+                }
+            }
 
             if (sub_b && !cliff_post_capped) {
                 const float smooth_dt = b70_slope_1_6(ctx);
@@ -4909,8 +4965,9 @@ bool common_speculative_build_tree(
                 for (const auto & c : feasible) {
                     const float p_cal = c.cum_p * b70_depth_discount(nodes[c.parent_idx].depth + 1, is_greedy);
                     const int32_t n_cur_v = 1 + drafted + (int32_t) kept.size();
-                    // keep post-cliff block when Sub-C already approved crossing the cliff
-                    if (sub_c && drafted <= 5 && n_cur_v >= 6) {
+                    // keep post-cliff block when Sub-C or Sub-C2 already approved crossing the cliff
+                    if ((sub_c && drafted <= 5 && n_cur_v >= 6) ||
+                        (sub_c2 && drafted <= 7 && n_cur_v >= 8)) {
                         kept.push_back(c);
                         continue;
                     }
@@ -5011,8 +5068,11 @@ bool common_speculative_build_tree_probabilistic(
     const bool t22c_active = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 4096);
     const bool sub_c       = t22c_active && (max_draft > 5);
     const bool sub_b       = t22c_active;
+    const bool sub_c2      = (ev_params != nullptr && ev_params->enabled && ev_params->ctx_pos >= 0 && max_draft > 7);
     const float ctx        = t22c_active ? (float) ev_params->ctx_pos : 0.0f;
     const float tps        = t22c_active ? b70_tps_est(ctx, false) : 0.0f;
+    const float ctx_c2     = sub_c2 ? std::max(4096.0f, (float) ev_params->ctx_pos) : 0.0f;
+    const float tps_c2     = sub_c2 ? b70_tps_est(ctx_c2, false) : 0.0f;
 
     std::vector<float> reach_p = { 1.0f };
     reach_p.reserve((size_t) max_draft + 1);
@@ -5055,9 +5115,11 @@ bool common_speculative_build_tree_probabilistic(
         if (step >= 1 && t22c_active) {
             std::vector<int32_t> kept_nodes;
             kept_nodes.reserve(eval_nodes.size());
+            const float slope9_v = b70_t_tgt_n(10, ctx) - b70_t_tgt_n(9, ctx);
             for (const int32_t u : eval_nodes) {
                 const int32_t n_cur_v    = 1 + drafted + (int32_t) kept_nodes.size();
-                const float   marg_v     = marg_v_for_cur(n_cur_v);
+                // defer the 8->9 cliff decision at drafted == 7 to Sub-C2 multi-step pre-eval
+                const float   marg_v     = (sub_c2 && drafted == 7) ? slope9_v : marg_v_for_cur(n_cur_v);
                 const float   est_tok_ev = reach_p[u] * 0.85f * drift_wor(nodes[u].depth + 1);
                 if (est_tok_ev >= tps * marg_v * 0.85f) {
                     kept_nodes.push_back(u);
@@ -5073,14 +5135,14 @@ bool common_speculative_build_tree_probabilistic(
             eval_nodes.resize((size_t) rem_slots);
         }
 
-        if (step >= 1 && t22c_active) {
-            const size_t n_sel         = eval_nodes.size();
-            const float  dft_step_cost = b70_t_dft((int32_t) n_sel, ctx);
+        if (step >= 1 && (t22c_active || (sub_c2 && drafted == 7))) {
+            const size_t n_sel = eval_nodes.size();
             float ev_step_1 = 0.0f;
             for (size_t k = 0; k < n_sel; ++k) {
                 const int32_t u = eval_nodes[k];
                 ev_step_1 += reach_p[u] * 0.85f * drift_wor(nodes[u].depth + 1);
             }
+            const float dft_step_cost = t22c_active ? b70_t_dft((int32_t) n_sel, ctx) : 0.0f;
 
             if (sub_c && drafted == 5) {
                 const int32_t h_tail = (n_sel == 1) ? std::min<int32_t>(rem_slots, 4) : 1;
@@ -5098,6 +5160,41 @@ bool common_speculative_build_tree_probabilistic(
                 const int32_t est_dft_steps = (n_sel == 1) ? std::min<int32_t>(rem_slots, 2) : 1;
                 const float   cliff_dt      = b70_t_tgt_n(target_v, ctx) - b70_t_tgt_n(6, ctx);
                 if (ev_tail < tps * ((float) est_dft_steps * dft_step_cost + cliff_dt)) {
+                    break;
+                }
+            }
+
+            if (sub_c2 && drafted == 7) {
+                bool any_c2 = false;
+                for (size_t j = 0; j < n_sel; ++j) {
+                    if (nodes[eval_nodes[j]].cum_p >= 0.45f) {
+                        any_c2 = true;
+                        break;
+                    }
+                }
+                if (!any_c2) {
+                    break;
+                }
+                const int32_t max_steps = std::min<int32_t>(rem_slots, 4);
+                float ev_tail_c2 = 0.0f;
+                int32_t rem_k = rem_slots;
+                int32_t est_dft_steps = 0;
+                const float streak_base = 0.88f;
+                const float r_c2        = 0.80f;
+                float step_scale = streak_base;
+                for (int32_t k = 0; k < max_steps && rem_k > 0; ++k) {
+                    const int32_t take = std::min<int32_t>((int32_t) n_sel, rem_k);
+                    for (int32_t j = 0; j < take; ++j) {
+                        ev_tail_c2 += nodes[eval_nodes[j]].cum_p * step_scale;
+                    }
+                    rem_k -= take;
+                    est_dft_steps++;
+                    step_scale *= r_c2;
+                }
+                const int32_t target_v_c2 = 8 + (rem_slots - rem_k);
+                const float   hurdle_c2   = tps_c2 * ((float) est_dft_steps * b70_t_dft((int32_t) n_sel, ctx_c2)
+                    + (b70_t_tgt_n(target_v_c2, ctx_c2) - b70_t_tgt_n(8, ctx_c2)));
+                if (ev_tail_c2 < hurdle_c2) {
                     break;
                 }
             }
@@ -5166,7 +5263,8 @@ bool common_speculative_build_tree_probabilistic(
             kept_plans.reserve(plans.size());
             for (const auto & pl : plans) {
                 const int32_t n_cur_v = 1 + drafted + (int32_t) kept_plans.size();
-                if (sub_c && drafted <= 5 && n_cur_v >= 6) {
+                if ((sub_c && drafted <= 5 && n_cur_v >= 6) ||
+                    (sub_c2 && drafted <= 7 && n_cur_v >= 8)) {
                     kept_plans.push_back(pl);
                     continue;
                 }
@@ -5196,6 +5294,22 @@ bool common_speculative_build_tree_probabilistic(
             const float   actual_cliff_dt = b70_t_tgt_n(target_v, ctx) - b70_t_tgt_n(6, ctx);
             if (ev_post < tps * actual_cliff_dt) {
                 plans.resize((size_t) pre_cliff_cnt);
+                cliff_post_capped = true;
+                if (plans.empty()) {
+                    break;
+                }
+            }
+        }
+        if (!cliff_post_capped && sub_c2 && drafted < 7 && drafted + (int32_t) plans.size() >= 8) {
+            const int32_t pre_cliff_cnt_c2 = 7 - drafted;
+            float ev_post_c2 = 0.0f;
+            for (size_t i = (size_t) pre_cliff_cnt_c2; i < plans.size(); ++i) {
+                ev_post_c2 += plans[i].ev_prim;
+            }
+            const int32_t target_v_c2        = 1 + drafted + (int32_t) plans.size();
+            const float   actual_cliff_dt_c2 = b70_t_tgt_n(target_v_c2, ctx_c2) - b70_t_tgt_n(8, ctx_c2);
+            if (ev_post_c2 < tps_c2 * actual_cliff_dt_c2) {
+                plans.resize((size_t) pre_cliff_cnt_c2);
                 cliff_post_capped = true;
                 if (plans.empty()) {
                     break;
@@ -5236,7 +5350,7 @@ bool common_speculative_build_tree_probabilistic(
             prim_recs.push_back({ u, c0, out_row, pl.q_max });
         }
 
-        if (!cliff_post_capped && !(step > 0 && max_draft < 10)) {
+        if (!cliff_post_capped && step == 0) {
             for (const auto & rec : prim_recs) {
                 if (n_leaves >= eff_branches || (int32_t) nodes.size() - 1 >= max_draft) {
                     break;
@@ -5252,9 +5366,7 @@ bool common_speculative_build_tree_probabilistic(
                 for (int32_t j_sib = 1;
                         n_leaves < eff_branches && (int32_t) nodes.size() - 1 < max_draft && m_rem > 1e-4f;
                         ++j_sib) {
-                    const float rem_gate = (max_draft < 9)
-                        ? 0.45f
-                        : (j_sib == 1 ? 0.32f : std::max(0.14f, 0.26f - 0.03f * (float) (j_sib - 2)));
+                    const float rem_gate = (j_sib <= 2) ? 0.45f : 0.35f;
                     if (m_rem <= rem_gate) {
                         break;
                     }
@@ -5263,12 +5375,19 @@ bool common_speculative_build_tree_probabilistic(
                         * std::clamp(0.25f + 0.55f * m_rem, 0.15f, 0.72f)
                         * drift_wor(child_d);
 
-                    if (t22c_active) {
+                    if (t22c_active || sub_c2) {
                         const int32_t drafted_now = (int32_t) nodes.size() - 1;
                         const int32_t next_v      = 1 + drafted_now + 1;
                         if (sub_c && next_v == 7) {
                             const float cliff_dt = b70_t_tgt_n(7, ctx) - b70_t_tgt_n(6, ctx);
                             if (ev_sib < tps * cliff_dt) {
+                                break;
+                            }
+                        }
+                        if (sub_c2 && next_v >= 9) {
+                            const float sib_dt_c2 = b70_t_tgt_n(next_v, ctx_c2) - b70_t_tgt_n(next_v - 1, ctx_c2);
+                            const float mult_c2   = (next_v == 9) ? 1.0f : 1.15f;
+                            if (ev_sib < tps_c2 * sib_dt_c2 * mult_c2) {
                                 break;
                             }
                         }

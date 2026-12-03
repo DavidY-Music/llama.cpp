@@ -23,7 +23,21 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context& ctx, ggml_tensor* ds
 
 void ggml_sycl_op_rms_norm_scale_fused(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* scale_tensor);
 
-void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context& ctx, ggml_tensor* dst, ggml_tensor* mul_tensor, ggml_tensor* add_tensor);
+void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
+                                     ggml_tensor * mul_tensor, ggml_tensor * add_tensor,
+                                     ggml_tensor * scale_mul_tensor = nullptr);
+
+void ggml_sycl_rms_norm_set_rows_q8_0_fused(ggml_backend_sycl_context & ctx,
+                                            ggml_tensor * rms_norm,
+                                            ggml_tensor * view_2d,
+                                            ggml_tensor * set_rows);
+
+void ggml_sycl_rms_norm_fwht_set_rows_q8_0_fused(ggml_backend_sycl_context & ctx,
+                                                 ggml_tensor * rms_norm,
+                                                 ggml_tensor * mm_had,
+                                                 ggml_tensor * reshape_out,
+                                                 ggml_tensor * view_2d,
+                                                 ggml_tensor * set_rows);
 
 bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
                                      ggml_tensor *               add,

@@ -1,5 +1,6 @@
 #include "norm.hpp"
 
+#include "cpy.hpp"
 #include "fusion.hpp"
 #include "ggml-sycl/common.hpp"
 #include "ggml-sycl/presets.hpp"
@@ -146,7 +147,7 @@ static void group_norm_f32(const float* x, float* dst, const int group_size, con
     }
 }
 
-template <bool do_multiply = false, bool do_add = false, bool dual_f16 = false>
+template <bool do_multiply = false, bool do_add = false, bool dual_f16 = false, bool has_out_scale = false>
 static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
     const int64_t dst_stride_col, const int64_t dst_stride_row, const int64_t dst_stride_channel, const int64_t dst_stride_sample,
@@ -155,7 +156,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
     const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
     const float* add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
     const int64_t add_stride_sample = 0, const int add_nrows = 0, const int add_nchannels = 0, const int add_nsamples = 0,
-    const float scale_mul = 1.0f, sycl::half* dst_f16 = nullptr) {
+    const float scale_mul = 1.0f, sycl::half* dst_f16 = nullptr, const float* out_scale_dd = nullptr) {
 
     static_assert(!do_add || do_multiply, "fusing add is not supported without multiplying");
 
@@ -244,6 +245,7 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
 
     const float mean = tmp / ncols;
     const float scale = sycl::rsqrt(mean + eps);
+    const float out_scale = has_out_scale ? *out_scale_dd : 1.0f;
 
     if (contig) {
         const sycl::float4 * x4   = reinterpret_cast<const sycl::float4 *>(x);
@@ -264,6 +266,9 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
             } else {
                 u = scale * v * scale_mul;
             }
+            if constexpr (has_out_scale) {
+                u *= out_scale;
+            }
             d4[i] = u;
             if constexpr (dual_f16) {
                 df16[i] = u.template convert<sycl::half, sycl::rounding_mode::rte>();
@@ -282,6 +287,9 @@ static void rms_norm_f32(const float* x, float* dst, const int ncols,
                 // running rms_norm and scale as two separate kernels
                 const float v = scale * x[col * src_stride_col];
                 u             = v * scale_mul;
+            }
+            if constexpr (has_out_scale) {
+                u *= out_scale;
             }
             dst[col * dst_stride_col] = u;
             if constexpr (dual_f16) {
@@ -468,14 +476,15 @@ static __dpct_inline__ float wg_reduce_sum_sg16(
     return tmp;
 }
 
-// register-cached wg=512 kernel for 1024 <= ncols <= 8192 (packed float4, optional residual add/dual f16)
-template <int WG_SIZE, int MAX_K, bool DO_MUL, bool DO_ADD, bool ADD_AB, bool DUAL_F16>
+// register-cached wg=512 kernel for 1024 <= ncols <= 8192 (packed float4, optional residual add/dual f16/out_scale)
+template <int WG_SIZE, int MAX_K, bool DO_MUL, bool DO_ADD, bool ADD_AB, bool DUAL_F16, bool HAS_OUT_SCALE = false>
 static void opt_rms_norm_regcache(
     queue_ptr q,
     const float * x, const float * b, float * sum,
     const float * mul, const float * add,
     float * dst, sycl::half * dst_f16,
-    int ncols, int64_t total_rows, float eps, float scale_mul) {
+    int ncols, int64_t total_rows, float eps, float scale_mul,
+    const float * out_scale_dd = nullptr) {
     static_assert(WG_SIZE % 16 == 0);
     static_assert(!ADD_AB || (!DO_ADD && DO_MUL));
     constexpr int N_SG = WG_SIZE / 16;
@@ -510,6 +519,7 @@ static void opt_rms_norm_regcache(
                 tmp = wg_reduce_sum_sg16<N_SG>(it, sg, s_sum, tmp);
 
                 const float          scale  = sycl::rsqrt(tmp / float(ncols) + eps);
+                const float          out_s  = HAS_OUT_SCALE ? *out_scale_dd : 1.0f;
                 sycl::float4 *       s4     = ADD_AB ? reinterpret_cast<sycl::float4 *>(sum + row_off) : nullptr;
                 sycl::float4 *       d4     = reinterpret_cast<sycl::float4 *>(dst + row_off);
                 sycl::half4 *        df16   = DUAL_F16 ? reinterpret_cast<sycl::half4 *>(dst_f16 + row_off) : nullptr;
@@ -532,6 +542,9 @@ static void opt_rms_norm_regcache(
                         if constexpr (DO_ADD) {
                             u += a4_add[i];
                         }
+                        if constexpr (HAS_OUT_SCALE) {
+                            u *= out_s;
+                        }
                         d4[i] = u;
                         if constexpr (DUAL_F16) {
                             df16[i] = u.template convert<sycl::half, sycl::rounding_mode::rte>();
@@ -542,26 +555,27 @@ static void opt_rms_norm_regcache(
     });
 }
 
-template <bool DO_MUL, bool DO_ADD, bool ADD_AB, bool DUAL_F16>
+template <bool DO_MUL, bool DO_ADD, bool ADD_AB, bool DUAL_F16, bool HAS_OUT_SCALE = false>
 static void dispatch_opt_rms_norm_regcache(
     queue_ptr q,
     const float * x, const float * b, float * sum,
     const float * mul, const float * add,
     float * dst, sycl::half * dst_f16,
-    int ncols, int64_t total_rows, float eps, float scale_mul) {
+    int ncols, int64_t total_rows, float eps, float scale_mul,
+    const float * out_scale_dd = nullptr) {
     const int n4 = ncols / 4;
     if (n4 <= 512) {
-        opt_rms_norm_regcache<512, 1, DO_MUL, DO_ADD, ADD_AB, DUAL_F16>(
-            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul);
+        opt_rms_norm_regcache<512, 1, DO_MUL, DO_ADD, ADD_AB, DUAL_F16, HAS_OUT_SCALE>(
+            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul, out_scale_dd);
     } else if (n4 <= 1024) {
-        opt_rms_norm_regcache<512, 2, DO_MUL, DO_ADD, ADD_AB, DUAL_F16>(
-            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul);
+        opt_rms_norm_regcache<512, 2, DO_MUL, DO_ADD, ADD_AB, DUAL_F16, HAS_OUT_SCALE>(
+            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul, out_scale_dd);
     } else if (n4 <= 1536) {
-        opt_rms_norm_regcache<512, 3, DO_MUL, DO_ADD, ADD_AB, DUAL_F16>(
-            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul);
+        opt_rms_norm_regcache<512, 3, DO_MUL, DO_ADD, ADD_AB, DUAL_F16, HAS_OUT_SCALE>(
+            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul, out_scale_dd);
     } else {
-        opt_rms_norm_regcache<512, 4, DO_MUL, DO_ADD, ADD_AB, DUAL_F16>(
-            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul);
+        opt_rms_norm_regcache<512, 4, DO_MUL, DO_ADD, ADD_AB, DUAL_F16, HAS_OUT_SCALE>(
+            q, x, b, sum, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul, out_scale_dd);
     }
 }
 
@@ -753,7 +767,7 @@ static void dispatch_opt_fused_rms_norm_mul_q8_1(
     }
 }
 
-template <bool do_multiply = false, bool do_add = false, bool dual_f16 = false>
+template <bool do_multiply = false, bool do_add = false, bool dual_f16 = false, bool has_out_scale = false>
 static void rms_norm_launch(
     const float * x, float * dst, const int ncols, const int nrows, const int nchannels, const int nsamples,
     const int64_t src_stride_col, const int64_t src_stride_row, const int64_t src_stride_channel, const int64_t src_stride_sample,
@@ -763,7 +777,7 @@ static void rms_norm_launch(
     const int64_t mul_stride_sample = 0, const int mul_nrows = 0, const int mul_nchannels = 0, const int mul_nsamples = 0,
     const float * add = nullptr, const int64_t add_stride_row = 0, const int64_t add_stride_channel = 0,
     const int64_t add_stride_sample = 0, const int add_nrows = 0, const int add_nchannels = 0, const int add_nsamples = 0,
-    const float scale_mul = 1.0f, sycl::half * dst_f16 = nullptr) {
+    const float scale_mul = 1.0f, sycl::half * dst_f16 = nullptr, const float * out_scale_dd = nullptr) {
     const int64_t total_rows = (int64_t) nrows * nchannels * nsamples;
     if (ncols <= 0 || total_rows <= 0) {
         return;
@@ -790,7 +804,7 @@ static void rms_norm_launch(
         packed_args = packed_args && dst_f16 != nullptr && (uintptr_t) dst_f16 % 16 == 0;
     }
 
-    if constexpr (!do_add && !dual_f16) {
+    if constexpr (!do_add && !dual_f16 && !has_out_scale) {
         if (WARP_SIZE == 16 && max_wg >= 128 && packed_args && ncols < 1024 && total_rows >= 4) {
             dispatch_opt_rms_norm_head_sg16<do_multiply>(
                 stream, x, mul, dst, ncols, total_rows, eps, scale_mul);
@@ -799,8 +813,8 @@ static void rms_norm_launch(
     }
 
     if (WARP_SIZE == 16 && max_wg >= 512 && packed_args && ncols >= 1024 && ncols <= 8192) {
-        dispatch_opt_rms_norm_regcache<do_multiply, do_add, false, dual_f16>(
-            stream, x, nullptr, nullptr, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul);
+        dispatch_opt_rms_norm_regcache<do_multiply, do_add, false, dual_f16, has_out_scale>(
+            stream, x, nullptr, nullptr, mul, add, dst, dst_f16, ncols, total_rows, eps, scale_mul, out_scale_dd);
         return;
     }
 
@@ -812,13 +826,13 @@ static void rms_norm_launch(
                 sycl::nd_range<3>(global_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<do_multiply, do_add, dual_f16>(x, dst, ncols,
+                    rms_norm_f32<do_multiply, do_add, dual_f16, has_out_scale>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, nullptr, WARP_SIZE,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
                         add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
-                        scale_mul, dst_f16);
+                        scale_mul, dst_f16, out_scale_dd);
                 });
         });
     } else {
@@ -831,13 +845,13 @@ static void rms_norm_launch(
                 sycl::nd_range<3>(global_dims * block_dims, block_dims),
                 [=](sycl::nd_item<3> item_ct1)
                 [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
-                    rms_norm_f32<do_multiply, do_add, dual_f16>(x, dst, ncols,
+                    rms_norm_f32<do_multiply, do_add, dual_f16, has_out_scale>(x, dst, ncols,
                         src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
                         dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
                         eps, item_ct1, get_pointer(s_sum_acc_ct1), work_group_size,
                         mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
                         add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
-                        scale_mul, dst_f16);
+                        scale_mul, dst_f16, out_scale_dd);
                 });
         });
     }
@@ -899,22 +913,30 @@ static void rms_norm_mul_add_f32_sycl(const float* x, const float* mul, const fl
         const int mul_nrows, const int mul_nchannels, const int mul_nsamples,
         const int64_t add_stride_row, const int64_t add_stride_channel, const int64_t add_stride_sample,
         const int add_nrows, const int add_nchannels, const int add_nsamples,
-        const float eps, queue_ptr stream, int device, sycl::half* dst_f16 = nullptr) {
-    if (dst_f16 != nullptr) {
-        rms_norm_launch<true, true, true>(x, dst, ncols, nrows, nchannels, nsamples,
+        const float eps, queue_ptr stream, int device, sycl::half* dst_f16 = nullptr,
+        const float* out_scale_dd = nullptr) {
+    auto launch = [&](auto dual_tag, auto scale_tag) {
+        rms_norm_launch<true, true, decltype(dual_tag)::value, decltype(scale_tag)::value>(
+            x, dst, ncols, nrows, nchannels, nsamples,
             src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
             dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
             eps, stream, device,
             mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
             add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples,
-            1.0f, dst_f16);
+            1.0f, dst_f16, out_scale_dd);
+    };
+    if (dst_f16 != nullptr) {
+        if (out_scale_dd != nullptr) {
+            launch(std::true_type{}, std::true_type{});
+        } else {
+            launch(std::true_type{}, std::false_type{});
+        }
     } else {
-        rms_norm_launch<true, true, false>(x, dst, ncols, nrows, nchannels, nsamples,
-            src_stride_col, src_stride_row, src_stride_channel, src_stride_sample,
-            dst_stride_col, dst_stride_row, dst_stride_channel, dst_stride_sample,
-            eps, stream, device,
-            mul, mul_stride_row, mul_stride_channel, mul_stride_sample, mul_nrows, mul_nchannels, mul_nsamples,
-            add, add_stride_row, add_stride_channel, add_stride_sample, add_nrows, add_nchannels, add_nsamples);
+        if (out_scale_dd != nullptr) {
+            launch(std::false_type{}, std::true_type{});
+        } else {
+            launch(std::false_type{}, std::false_type{});
+        }
     }
 }
 
@@ -1249,7 +1271,8 @@ void ggml_sycl_op_rms_norm_fused(ggml_backend_sycl_context & ctx, ggml_tensor * 
 }
 
 void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tensor * dst,
-                                     ggml_tensor * mul_tensor, ggml_tensor * add_tensor) {
+                                     ggml_tensor * mul_tensor, ggml_tensor * add_tensor,
+                                     ggml_tensor * scale_mul_tensor) {
     const ggml_tensor * rms_norm_src = dst->src[0];
     float eps = 0.0f;
     memcpy(&eps, dst->op_params, sizeof(float));
@@ -1279,7 +1302,21 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
         GGML_ASSERT(false);
     }
 
-    float * dst_dd = static_cast<float *>(add_tensor->data);
+    ggml_tensor * out_tensor   = add_tensor;
+    const float * out_scale_dd = nullptr;
+    if (scale_mul_tensor != nullptr) {
+        const ggml_tensor * scale_src =
+            (scale_mul_tensor->src[0] == add_tensor) ? scale_mul_tensor->src[1] : scale_mul_tensor->src[0];
+        GGML_ASSERT(scale_mul_tensor->src[0] == add_tensor || scale_mul_tensor->src[1] == add_tensor);
+        GGML_ASSERT(scale_mul_tensor->type == GGML_TYPE_F32);
+        GGML_ASSERT(scale_src->type == GGML_TYPE_F32);
+        GGML_ASSERT(ggml_nelements(scale_src) == 1);
+        GGML_ASSERT(ggml_is_contiguous(scale_src));
+        out_tensor   = scale_mul_tensor;
+        out_scale_dd = static_cast<const float *>(scale_src->data);
+    }
+
+    float * dst_dd = static_cast<float *>(out_tensor->data);
 
     dpct::queue_ptr main_stream = ctx.stream();
     SYCL_CHECK(ggml_sycl_set_device(ctx.device));
@@ -1302,12 +1339,12 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
     const int64_t s02 = rms_norm_src->nb[2] / ts0;
     const int64_t s03 = rms_norm_src->nb[3] / ts0;
 
-    const size_t tdst = ggml_type_size(add_tensor->type);
-    GGML_ASSERT(add_tensor->nb[0] == tdst);
-    const int64_t d00 = add_tensor->nb[0] / tdst;
-    const int64_t d01 = add_tensor->nb[1] / tdst;
-    const int64_t d02 = add_tensor->nb[2] / tdst;
-    const int64_t d03 = add_tensor->nb[3] / tdst;
+    const size_t tdst = ggml_type_size(out_tensor->type);
+    GGML_ASSERT(out_tensor->nb[0] == tdst);
+    const int64_t d00 = out_tensor->nb[0] / tdst;
+    const int64_t d01 = out_tensor->nb[1] / tdst;
+    const int64_t d02 = out_tensor->nb[2] / tdst;
+    const int64_t d03 = out_tensor->nb[3] / tdst;
 
     const size_t ts_mul = ggml_type_size(mul_src->type);
     GGML_ASSERT(mul_src->nb[0] == ts_mul);
@@ -1328,7 +1365,7 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
     const int add_nsamples  = add_src->ne[3];
 
     const size_t n_elems = (size_t) ne00 * (size_t) ne01 * (size_t) ne02 * (size_t) ne03;
-    if (ggml_are_same_shape(rms_norm_src, add_tensor) && ne00 >= 1024 && (ne00 % 4) == 0 &&
+    if (ggml_are_same_shape(rms_norm_src, out_tensor) && ne00 >= 1024 && (ne00 % 4) == 0 &&
         mul_nrows == 1 && mul_nchannels == 1 && mul_nsamples == 1 &&
         add_nrows == ne01 && add_nchannels == ne02 && add_nsamples == ne03 &&
         is_norm_layout_packed(ne00, ne01, ne02, ne03, s00, s01, s02, s03) &&
@@ -1336,13 +1373,14 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
         is_norm_layout_packed(ne00, ne01, ne02, ne03, 1, add_s01, add_s02, add_s03) &&
         (uintptr_t) src0_dd % 16 == 0 && (uintptr_t) mul_dd % 16 == 0 &&
         (uintptr_t) add_dd % 16 == 0 && (uintptr_t) dst_dd % 16 == 0) {
-        sycl::half * dst_f16 = ctx.try_claim_pending_src1_f16(add_tensor, n_elems);
+        sycl::half * dst_f16 = ctx.try_claim_pending_src1_f16(out_tensor, n_elems);
         if (dst_f16 != nullptr && (uintptr_t) dst_f16 % 16 == 0) {
             rms_norm_mul_add_f32_sycl(src0_dd, mul_dd, add_dd, dst_dd, ne00, ne01, ne02, ne03,
                 s00, s01, s02, s03, d00, d01, d02, d03,
                 mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples,
-                add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device, dst_f16);
-            ctx.mark_pending_src1_f16_populated(add_tensor, n_elems);
+                add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples,
+                eps, main_stream, ctx.device, dst_f16, out_scale_dd);
+            ctx.mark_pending_src1_f16_populated(out_tensor, n_elems);
             return;
         }
     }
@@ -1350,7 +1388,473 @@ void ggml_sycl_op_rms_norm_fused_add(ggml_backend_sycl_context & ctx, ggml_tenso
     rms_norm_mul_add_f32_sycl(src0_dd, mul_dd, add_dd, dst_dd, ne00, ne01, ne02, ne03,
         s00, s01, s02, s03, d00, d01, d02, d03,
         mul_s01, mul_s02, mul_s03, mul_nrows, mul_nchannels, mul_nsamples,
-        add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples, eps, main_stream, ctx.device);
+        add_s01, add_s02, add_s03, add_nrows, add_nchannels, add_nsamples,
+        eps, main_stream, ctx.device, nullptr, out_scale_dd);
+}
+
+template <typename SubGroup>
+static __dpct_inline__ void quantize_q8_0_sg16(
+    const SubGroup & sg, const int lane, const float v0, const float v1,
+    block_q8_0 * __restrict__ blk) {
+    float amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
+    amax       = sycl::reduce_over_group(sg, amax, sycl::maximum<>());
+
+    const float d  = div_correctly_rounded(amax, 127.0f);
+    const float id = amax != 0.0f ? div_correctly_rounded(127.0f, amax) : 0.0f;
+    if (lane == 0) {
+        blk->d = d;
+    }
+    blk->qs[lane]      = static_cast<int8_t>(static_cast<int>(sycl::rint(v0 * id)));
+    blk->qs[lane + 16] = static_cast<int8_t>(static_cast<int>(sycl::rint(v1 * id)));
+}
+
+template <int MAX_P, int ROWS_PER_WG>
+static void rms_norm_set_rows_q8_0_sg16_sycl(
+    const float * __restrict__ src0_d,
+    const char * __restrict__ idxs_d,
+    block_q8_0 * __restrict__ dst_d,
+    const int D,
+    const int n_head_kv,
+    const int64_t s01,
+    const int64_t s02,
+    const size_t idx_nb10,
+    const size_t dst_nb1,
+    const int64_t dst_ne1,
+    const int64_t nr,
+    const float eps,
+    queue_ptr stream) {
+    static_assert(MAX_P % 2 == 0);
+    constexpr int SG_SIZE  = 16;
+    constexpr int WG_SIZE  = ROWS_PER_WG * SG_SIZE;
+    constexpr int MAX_BLKS = MAX_P / 2;
+    const int64_t n_wg     = (nr + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    const int     n_blocks = D / QK8_0;
+    const sycl::uint3 n_head_kv_fd = init_fastdiv_values(static_cast<uint64_t>(n_head_kv));
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto    sg       = item.get_sub_group();
+            const int     sg_id    = (int) sg.get_group_linear_id();
+            const int     lane     = (int) sg.get_local_linear_id();
+            const int64_t head_row = (int64_t) item.get_group(0) * ROWS_PER_WG + sg_id;
+            if (head_row >= nr) {
+                return;
+            }
+
+            const sycl::uint2 tok_head = fast_div_modulo(static_cast<uint32_t>(head_row), n_head_kv_fd);
+            const int64_t     tok      = static_cast<int64_t>(tok_head.x());
+            const int64_t     head     = static_cast<int64_t>(tok_head.y());
+
+            const int64_t dst_row = *reinterpret_cast<const int64_t *>(idxs_d + (size_t) tok * idx_nb10);
+            if (dst_row < 0 || dst_row >= dst_ne1) {
+                return;
+            }
+
+            const float * x_row = src0_d + (size_t) head * s01 + (size_t) tok * s02;
+
+            sycl::float2 x2_reg[MAX_BLKS];
+            float        sum_sq = 0.0f;
+#pragma unroll
+            for (int b = 0; b < MAX_BLKS; ++b) {
+                if (b < n_blocks) {
+                    const int   col0 = b * QK8_0 + lane;
+                    const float xv0  = x_row[col0];
+                    const float xv1  = x_row[col0 + 16];
+                    x2_reg[b] = sycl::float2(xv0, xv1);
+                    sum_sq += xv0 * xv0 + xv1 * xv1;
+                }
+            }
+
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(sum_sq / (float) D + eps);
+
+            block_q8_0 * dst_head = reinterpret_cast<block_q8_0 *>(
+                reinterpret_cast<char *>(dst_d) + (size_t) dst_row * dst_nb1) + head * n_blocks;
+
+#pragma unroll
+            for (int b = 0; b < MAX_BLKS; ++b) {
+                if (b < n_blocks) {
+                    const float v0 = x2_reg[b].x() * inv_rms;
+                    const float v1 = x2_reg[b].y() * inv_rms;
+                    quantize_q8_0_sg16(sg, lane, v0, v1, dst_head + b);
+                }
+            }
+        });
+}
+
+template <int MAX_P>
+static void dispatch_rms_norm_set_rows_q8_0_sg16_p(
+    const float * src0_d, const char * idxs_d, block_q8_0 * dst_d,
+    const int D, const int n_head_kv, const int64_t s01, const int64_t s02,
+    const size_t idx_nb10, const size_t dst_nb1, const int64_t dst_ne1,
+    const int64_t nr, const float eps, queue_ptr stream) {
+    if (nr <= 512) {
+        rms_norm_set_rows_q8_0_sg16_sycl<MAX_P, 1>(
+            src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+    } else {
+        rms_norm_set_rows_q8_0_sg16_sycl<MAX_P, 4>(
+            src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+    }
+}
+
+void ggml_sycl_rms_norm_set_rows_q8_0_fused(ggml_backend_sycl_context & ctx,
+                                            ggml_tensor * rms_norm,
+                                            ggml_tensor * view_2d,
+                                            ggml_tensor * set_rows) {
+    scope_op_debug_print scope_dbg_print(__func__, set_rows, /*num_src=*/2);
+
+    const ggml_tensor * src0 = rms_norm->src[0];
+    const ggml_tensor * idxs = set_rows->src[1];
+
+    GGML_ASSERT(rms_norm->op == GGML_OP_RMS_NORM);
+    GGML_ASSERT(view_2d->op == GGML_OP_VIEW);
+    GGML_ASSERT(set_rows->op == GGML_OP_SET_ROWS);
+    GGML_ASSERT(src0->type == GGML_TYPE_F32);
+    GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(view_2d->type == GGML_TYPE_F32);
+    GGML_ASSERT(set_rows->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(idxs->type == GGML_TYPE_I64);
+
+    const int64_t D         = src0->ne[0];
+    const int64_t n_head_kv = src0->ne[1];
+    const int64_t n_tokens  = src0->ne[2];
+    const int64_t nr        = n_head_kv * n_tokens;
+
+    GGML_ASSERT(src0->ne[3] == 1);
+    GGML_ASSERT(D > 0 && D <= 512 && (D % QK8_0) == 0);
+    GGML_ASSERT(n_head_kv > 0 && n_tokens >= 0);
+    GGML_ASSERT(nr <= std::numeric_limits<int32_t>::max());
+    GGML_ASSERT(view_2d->view_src == rms_norm && view_2d->view_offs == 0);
+    GGML_ASSERT(view_2d->ne[0] == D * n_head_kv && view_2d->ne[1] == n_tokens);
+    GGML_ASSERT(view_2d->ne[2] == 1 && view_2d->ne[3] == 1);
+    GGML_ASSERT(rms_norm->nb[0] == sizeof(float) && rms_norm->nb[1] == (size_t) D * sizeof(float));
+    GGML_ASSERT(view_2d->nb[0] == sizeof(float) && view_2d->nb[1] == rms_norm->nb[2]);
+    GGML_ASSERT(set_rows->ne[0] == view_2d->ne[0] && set_rows->ne[2] == 1 && set_rows->ne[3] == 1);
+    GGML_ASSERT(idxs->ne[0] == n_tokens && idxs->ne[1] == 1 && idxs->ne[2] == 1 && idxs->ne[3] == 1);
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const size_t ts0 = ggml_type_size(src0->type);
+    GGML_ASSERT(src0->nb[0] == ts0);
+    GGML_ASSERT(src0->nb[1] % ts0 == 0 && src0->nb[2] % ts0 == 0);
+    const int64_t s01 = src0->nb[1] / ts0;
+    const int64_t s02 = src0->nb[2] / ts0;
+
+    GGML_ASSERT(set_rows->nb[0] == sizeof(block_q8_0));
+    const size_t  dst_nb1  = set_rows->nb[1];
+    const int64_t dst_ne1  = set_rows->ne[1];
+    const size_t  idx_nb10 = idxs->nb[0];
+
+    if (nr <= 0) {
+        return;
+    }
+
+    queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float * src0_d = static_cast<const float *>(src0->data);
+    const char *  idxs_d = static_cast<const char *>(idxs->data);
+    block_q8_0 *  dst_d  = static_cast<block_q8_0 *>(set_rows->data);
+
+    if (D <= 256) {
+        dispatch_rms_norm_set_rows_q8_0_sg16_p<16>(
+            src0_d, idxs_d, dst_d, (int) D, (int) n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, main_stream);
+    } else {
+        dispatch_rms_norm_set_rows_q8_0_sg16_p<32>(
+            src0_d, idxs_d, dst_d, (int) D, (int) n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, main_stream);
+    }
+}
+
+template <typename SubGroup>
+static __dpct_inline__ void quantize_q8_0_sg32(
+    const SubGroup & sg, const int lane, const float v,
+    block_q8_0 * __restrict__ blk) {
+    static_assert(QK8_0 == 32);
+    float amax = sycl::fabs(v);
+    amax       = sycl::reduce_over_group(sg, amax, sycl::maximum<>());
+
+    const float d  = div_correctly_rounded(amax, 127.0f);
+    const float id = amax != 0.0f ? div_correctly_rounded(127.0f, amax) : 0.0f;
+    if (lane == 0) {
+        blk->d = d;
+    }
+    blk->qs[lane] = static_cast<int8_t>(static_cast<int>(sycl::rint(v * id)));
+}
+
+template <int MAX_EL, int N_ROT, int ROWS_PER_WG>
+static void rms_norm_fwht_set_rows_q8_0_sg32_sycl(
+    const float * __restrict__ src0_d,
+    const char * __restrict__ idxs_d,
+    block_q8_0 * __restrict__ dst_d,
+    const int D,
+    const int n_head_kv,
+    const int64_t s01,
+    const int64_t s02,
+    const size_t idx_nb10,
+    const size_t dst_nb1,
+    const int64_t dst_ne1,
+    const int64_t nr,
+    const float eps,
+    queue_ptr stream) {
+    static_assert(MAX_EL == 8 || MAX_EL == 16);
+    static_assert(N_ROT == 64 || N_ROT == 128 || N_ROT == 256 || N_ROT == 512);
+    static_assert(N_ROT <= MAX_EL * 32);
+
+    constexpr int SG_SIZE     = 32;
+    constexpr int WG_SIZE     = ROWS_PER_WG * SG_SIZE;
+    constexpr int rot_el      = N_ROT / SG_SIZE;
+    const int64_t n_wg        = (nr + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    const int     el          = D / SG_SIZE;
+    const float   fwht_scale  = 1.0f / sqrtf((float) N_ROT);
+    const sycl::uint3 n_head_kv_fd = init_fastdiv_values(static_cast<uint64_t>(n_head_kv));
+
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(32)]] {
+            const auto    sg       = item.get_sub_group();
+            const int     sg_id    = (int) sg.get_group_linear_id();
+            const int     lane     = (int) sg.get_local_linear_id();
+            const int64_t head_row = (int64_t) item.get_group(0) * ROWS_PER_WG + sg_id;
+            if (head_row >= nr) {
+                return;
+            }
+
+            int64_t tok, head;
+            if (n_head_kv == 1) {
+                tok  = head_row;
+                head = 0;
+            } else {
+                const sycl::uint2 tok_head = fast_div_modulo(static_cast<uint32_t>(head_row), n_head_kv_fd);
+                tok  = static_cast<int64_t>(tok_head.x());
+                head = static_cast<int64_t>(tok_head.y());
+            }
+
+            const int64_t dst_row = *reinterpret_cast<const int64_t *>(idxs_d + (size_t) tok * idx_nb10);
+            if (dst_row < 0 || dst_row >= dst_ne1) {
+                return;
+            }
+
+            const float * x_row = src0_d + (size_t) head * s01 + (size_t) tok * s02;
+
+            float reg[MAX_EL];
+            float sum_sq = 0.0f;
+#pragma unroll
+            for (int i = 0; i < MAX_EL; ++i) {
+                if (i < el) {
+                    const float v = x_row[i * 32 + lane];
+                    reg[i] = v;
+                    sum_sq += v * v;
+                }
+            }
+
+            sum_sq = sycl::reduce_over_group(sg, sum_sq, sycl::plus<float>());
+            const float inv_rms = sycl::rsqrt(sum_sq / (float) D + eps);
+
+#pragma unroll
+            for (int i = 0; i < MAX_EL; ++i) {
+                if (i < el) {
+                    reg[i] = (reg[i] * inv_rms) * fwht_scale;
+                }
+            }
+
+#pragma unroll
+            for (int h = 1; h < 32; h *= 2) {
+#pragma unroll
+                for (int i = 0; i < MAX_EL; ++i) {
+                    if (i < el) {
+                        const float val  = reg[i];
+                        const float val2 = dpct::permute_sub_group_by_xor(sg, val, h, 32);
+                        reg[i] = (lane & h) == 0 ? val + val2 : val2 - val;
+                    }
+                }
+            }
+
+#pragma unroll
+            for (int b = 0; b < MAX_EL; b += rot_el) {
+                if (b < el) {
+#pragma unroll
+                    for (int step = 1; step < rot_el; step *= 2) {
+#pragma unroll
+                        for (int j = 0; j < rot_el; j += 2 * step) {
+#pragma unroll
+                            for (int k = 0; k < step; ++k) {
+                                const float a = reg[b + j + k];
+                                const float c = reg[b + j + k + step];
+                                reg[b + j + k]        = a + c;
+                                reg[b + j + k + step] = a - c;
+                            }
+                        }
+                    }
+                }
+            }
+
+            block_q8_0 * dst_head = reinterpret_cast<block_q8_0 *>(
+                reinterpret_cast<char *>(dst_d) + (size_t) dst_row * dst_nb1) + head * el;
+
+#pragma unroll
+            for (int i = 0; i < MAX_EL; ++i) {
+                if (i < el) {
+                    quantize_q8_0_sg32(sg, lane, reg[i], dst_head + i);
+                }
+            }
+        });
+}
+
+template <int MAX_EL, int N_ROT>
+static void dispatch_rms_norm_fwht_set_rows_q8_0_sg32_rows(
+    const float * src0_d, const char * idxs_d, block_q8_0 * dst_d,
+    const int D, const int n_head_kv, const int64_t s01, const int64_t s02,
+    const size_t idx_nb10, const size_t dst_nb1, const int64_t dst_ne1,
+    const int64_t nr, const float eps, queue_ptr stream) {
+    if (nr <= 512) {
+        rms_norm_fwht_set_rows_q8_0_sg32_sycl<MAX_EL, N_ROT, 1>(
+            src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+    } else {
+        rms_norm_fwht_set_rows_q8_0_sg32_sycl<MAX_EL, N_ROT, 4>(
+            src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+    }
+}
+
+template <int MAX_EL>
+static void dispatch_rms_norm_fwht_set_rows_q8_0_sg32_nrot(
+    const float * src0_d, const char * idxs_d, block_q8_0 * dst_d,
+    const int D, const int n_rot, const int n_head_kv, const int64_t s01, const int64_t s02,
+    const size_t idx_nb10, const size_t dst_nb1, const int64_t dst_ne1,
+    const int64_t nr, const float eps, queue_ptr stream) {
+    switch (n_rot) {
+        case 64:
+            dispatch_rms_norm_fwht_set_rows_q8_0_sg32_rows<MAX_EL, 64>(
+                src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+                idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+            break;
+        case 128:
+            dispatch_rms_norm_fwht_set_rows_q8_0_sg32_rows<MAX_EL, 128>(
+                src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+                idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+            break;
+        case 256:
+            dispatch_rms_norm_fwht_set_rows_q8_0_sg32_rows<MAX_EL, 256>(
+                src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+                idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+            break;
+        case 512:
+            if constexpr (512 <= MAX_EL * 32) {
+                dispatch_rms_norm_fwht_set_rows_q8_0_sg32_rows<MAX_EL, 512>(
+                    src0_d, idxs_d, dst_d, D, n_head_kv, s01, s02,
+                    idx_nb10, dst_nb1, dst_ne1, nr, eps, stream);
+            } else {
+                GGML_ABORT("unsupported n_rot > MAX_EL * 32");
+            }
+            break;
+        default:
+            GGML_ABORT("unsupported n_rot");
+    }
+}
+
+void ggml_sycl_rms_norm_fwht_set_rows_q8_0_fused(ggml_backend_sycl_context & ctx,
+                                                 ggml_tensor * rms_norm,
+                                                 ggml_tensor * mm_had,
+                                                 ggml_tensor * reshape_out,
+                                                 ggml_tensor * view_2d,
+                                                 ggml_tensor * set_rows) {
+    scope_op_debug_print scope_dbg_print(__func__, set_rows, /*num_src=*/2);
+
+    GGML_ASSERT(rms_norm != nullptr && mm_had != nullptr && reshape_out != nullptr &&
+                view_2d != nullptr && set_rows != nullptr);
+
+    const ggml_tensor * src0    = rms_norm->src[0];
+    const ggml_tensor * had_src = mm_had->src[1];
+    const ggml_tensor * idxs    = set_rows->src[1];
+
+    GGML_ASSERT(rms_norm->op == GGML_OP_RMS_NORM);
+    GGML_ASSERT(mm_had->op == GGML_OP_MUL_MAT);
+    GGML_ASSERT(ggml_get_op_params_i32(mm_had, 1) == GGML_HINT_SRC0_IS_HADAMARD);
+    GGML_ASSERT(mm_had->src[0] != nullptr && had_src != nullptr);
+    GGML_ASSERT(had_src == rms_norm ||
+                (had_src->op == GGML_OP_RESHAPE && had_src->view_src == rms_norm &&
+                 had_src->view_offs == 0 && ggml_is_contiguous(had_src)));
+    GGML_ASSERT(reshape_out->op == GGML_OP_RESHAPE && reshape_out->view_src == mm_had && reshape_out->view_offs == 0);
+    GGML_ASSERT(view_2d->op == GGML_OP_VIEW);
+    // ggml_view_2d unwraps reshape_out->view_src to mm_had when built with ggml_reshape_4d
+    GGML_ASSERT((view_2d->view_src == reshape_out ||
+                 (view_2d->src[0] == reshape_out && view_2d->view_src == mm_had)) &&
+                view_2d->view_offs == 0);
+    GGML_ASSERT(set_rows->op == GGML_OP_SET_ROWS && set_rows->src[0] == view_2d);
+
+    GGML_ASSERT(src0 != nullptr && src0->type == GGML_TYPE_F32 && rms_norm->type == GGML_TYPE_F32);
+    GGML_ASSERT(mm_had->type == GGML_TYPE_F32 && had_src->type == GGML_TYPE_F32 &&
+                reshape_out->type == GGML_TYPE_F32 && view_2d->type == GGML_TYPE_F32);
+    GGML_ASSERT(set_rows->type == GGML_TYPE_Q8_0);
+    GGML_ASSERT(idxs != nullptr && idxs->type == GGML_TYPE_I64);
+
+    const int64_t D         = src0->ne[0];
+    const int64_t n_head_kv = src0->ne[1];
+    const int64_t n_tokens  = src0->ne[2];
+    const int64_t nr        = n_head_kv * n_tokens;
+
+    GGML_ASSERT(src0->ne[3] == 1);
+    GGML_ASSERT(D > 0 && D <= 512 && (D % 32) == 0);
+    GGML_ASSERT(n_head_kv > 0 && n_tokens >= 0);
+    GGML_ASSERT(nr <= std::numeric_limits<int32_t>::max());
+
+    const int64_t n_rot = mm_had->src[0]->ne[0];
+    GGML_ASSERT(n_rot == 64 || n_rot == 128 || n_rot == 256 || n_rot == 512);
+    GGML_ASSERT(mm_had->src[0]->ne[1] == n_rot && mm_had->src[0]->ne[2] == 1 && mm_had->src[0]->ne[3] == 1);
+    GGML_ASSERT((D % n_rot) == 0 && n_rot <= D);
+
+    GGML_ASSERT(ggml_are_same_shape(src0, rms_norm) && ggml_is_contiguous(rms_norm));
+    GGML_ASSERT(ggml_is_contiguous(mm_had) && ggml_are_same_shape(had_src, mm_had));
+    GGML_ASSERT(ggml_nelements(had_src) == ggml_nelements(src0));
+    GGML_ASSERT(ggml_is_contiguous(reshape_out) && ggml_are_same_shape(reshape_out, src0));
+    GGML_ASSERT(view_2d->ne[0] == D * n_head_kv && view_2d->ne[1] == n_tokens);
+    GGML_ASSERT(view_2d->ne[2] == 1 && view_2d->ne[3] == 1 && ggml_is_contiguous(view_2d));
+    GGML_ASSERT(set_rows->ne[0] == view_2d->ne[0] && set_rows->ne[2] == 1 && set_rows->ne[3] == 1);
+    GGML_ASSERT(set_rows->nb[0] == sizeof(block_q8_0));
+    GGML_ASSERT(set_rows->nb[1] >= (size_t) (set_rows->ne[0] / QK8_0) * sizeof(block_q8_0));
+    GGML_ASSERT(idxs->ne[0] == n_tokens && idxs->ne[1] == 1 && idxs->ne[2] == 1 && idxs->ne[3] == 1);
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+    GGML_ASSERT(eps >= 0.0f);
+
+    const size_t ts0 = ggml_type_size(src0->type);
+    GGML_ASSERT(src0->nb[0] == ts0 && src0->nb[1] % ts0 == 0 && src0->nb[2] % ts0 == 0);
+    const int64_t s01 = src0->nb[1] / ts0;
+    const int64_t s02 = src0->nb[2] / ts0;
+
+    const size_t  dst_nb1  = set_rows->nb[1];
+    const int64_t dst_ne1  = set_rows->ne[1];
+    const size_t  idx_nb10 = idxs->nb[0];
+
+    if (nr <= 0) {
+        return;
+    }
+
+    queue_ptr main_stream = ctx.stream();
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+
+    const float * src0_d = static_cast<const float *>(src0->data);
+    const char *  idxs_d = static_cast<const char *>(idxs->data);
+    block_q8_0 *  dst_d  = static_cast<block_q8_0 *>(set_rows->data);
+
+    if (D <= 256) {
+        dispatch_rms_norm_fwht_set_rows_q8_0_sg32_nrot<8>(
+            src0_d, idxs_d, dst_d, (int) D, (int) n_rot, (int) n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, main_stream);
+    } else {
+        dispatch_rms_norm_fwht_set_rows_q8_0_sg32_nrot<16>(
+            src0_d, idxs_d, dst_d, (int) D, (int) n_rot, (int) n_head_kv, s01, s02,
+            idx_nb10, dst_nb1, dst_ne1, nr, eps, main_stream);
+    }
 }
 
 // ADD(a, b) -> RMS_NORM -> MUL(w) in one launch. The sum (read by a later residual add) and

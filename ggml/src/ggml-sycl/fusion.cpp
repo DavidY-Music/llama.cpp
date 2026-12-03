@@ -2,6 +2,7 @@
 #include "binbcast.hpp"
 
 #include <algorithm>
+#include <limits>
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
 // Weight formats accepted by DnnlGemmWrapper::row_gemm F16 prefill path via ggml_get_to_fp16_sycl().
@@ -190,20 +191,118 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return ggml_sycl_can_fuse(cgraph, node_idx + 1, { GGML_OP_RMS_NORM, GGML_OP_MUL }, {});
     }
 
-    if (!ggml_can_fuse(cgraph, node_idx, ops)) {
-        return false;
-    }
-
-    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM &&
-        ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ROPE) {
-        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
-        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
-
+    const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+        if (!a || !b || !a->data || !b->data) {
+            return false;
+        }
+        return ggml_backend_sycl_context::ranges_overlap(
+            a->data, ggml_backend_sycl_context::tensor_span_bytes(a),
+            b->data, ggml_backend_sycl_context::tensor_span_bytes(b));
+    };
+    const auto overlaps_target = [&](const ggml_tensor * dst, const ggml_tensor * src) {
+        return overlaps(dst, src) || (dst && dst->view_src != nullptr && overlaps(dst->view_src, src));
+    };
+    const auto same_layout = [](const ggml_tensor * a, const ggml_tensor * b) {
+        return a && b && a->data == b->data &&
+               a->nb[0] == b->nb[0] && a->nb[1] == b->nb[1] &&
+               a->nb[2] == b->nb[2] && a->nb[3] == b->nb[3];
+    };
+    const auto kv_view_set_rows_q8_0_ok = [&](const ggml_tensor * prev,
+                                              const ggml_tensor * view_2d,
+                                              const ggml_tensor * set_rows) {
+        if (!prev || !view_2d || !set_rows) {
+            return false;
+        }
+        if (prev->type != GGML_TYPE_F32 || prev->nb[0] != sizeof(float) || !ggml_is_contiguous(prev) ||
+            prev->ne[0] <= 0 || prev->ne[0] > 512 || (prev->ne[0] % 32) != 0 || prev->ne[3] != 1) {
+            return false;
+        }
+        // ggml_view_2d unwraps prev->view_src (e.g. mm_had when prev is a reshape view)
+        const ggml_tensor * expected_view_src  = prev->view_src ? prev->view_src : prev;
+        const size_t        expected_view_offs = prev->view_src ? prev->view_offs : 0;
+        if (view_2d->src[0] != prev || view_2d->view_src != expected_view_src || view_2d->view_offs != expected_view_offs ||
+            view_2d->type != GGML_TYPE_F32 ||
+            view_2d->ne[0] != prev->ne[0] * prev->ne[1] ||
+            view_2d->ne[1] != prev->ne[2] ||
+            view_2d->ne[2] != 1 || view_2d->ne[3] != 1 ||
+            !ggml_is_contiguous(view_2d)) {
+            return false;
+        }
+        const ggml_tensor * idxs = set_rows->src[1];
+        if (set_rows->type != GGML_TYPE_Q8_0 || set_rows->src[0] != view_2d ||
+            !idxs || idxs->type != GGML_TYPE_I64 || !ggml_is_contiguous(idxs) ||
+            set_rows->ne[0] != view_2d->ne[0] || set_rows->ne[2] != 1 || set_rows->ne[3] != 1 ||
+            set_rows->nb[0] != ggml_type_size(GGML_TYPE_Q8_0) || !ggml_is_contiguous_rows(set_rows) ||
+            prev->ne[1] <= 0 || prev->ne[2] < 0 ||
+            prev->ne[1] * prev->ne[2] > std::numeric_limits<int32_t>::max() ||
+            idxs->ne[0] != prev->ne[2] || idxs->ne[1] != 1 || idxs->ne[2] != 1 || idxs->ne[3] != 1) {
+            return false;
+        }
+        if (!set_rows->data || !idxs->data || overlaps_target(set_rows, idxs)) {
+            return false;
+        }
+        return true;
+    };
+    const auto hadamard_chain_ok = [](const ggml_tensor * prev,
+                                      const ggml_tensor * reshape_in,
+                                      const ggml_tensor * mm_had,
+                                      const ggml_tensor * reshape_out) {
+        if (!prev || !reshape_in || !mm_had || !reshape_out) {
+            return false;
+        }
+        if (prev->type != GGML_TYPE_F32 || prev->nb[0] != sizeof(float) ||
+            prev->ne[3] != 1 || prev->ne[0] <= 0 || prev->ne[0] > 512 || (prev->ne[0] % 32) != 0 ||
+            !ggml_is_contiguous(prev)) {
+            return false;
+        }
+        const ggml_tensor * expected_in_view_src  = prev->view_src ? prev->view_src : prev;
+        const size_t        expected_in_view_offs = prev->view_src ? prev->view_offs : 0;
+        if (reshape_in->op != GGML_OP_RESHAPE || reshape_in->src[0] != prev ||
+            reshape_in->view_src != expected_in_view_src || reshape_in->view_offs != expected_in_view_offs ||
+            reshape_in->type != GGML_TYPE_F32 || !ggml_is_contiguous(reshape_in)) {
+            return false;
+        }
+        const int64_t n_rot = reshape_in->ne[0];
+        if (n_rot != 64 && n_rot != 128 && n_rot != 256 && n_rot != 512) {
+            return false;
+        }
+        if ((prev->ne[0] % n_rot) != 0 ||
+            reshape_in->ne[1] != ggml_nelements(prev) / n_rot ||
+            reshape_in->ne[2] != 1 || reshape_in->ne[3] != 1) {
+            return false;
+        }
+        if (mm_had->op != GGML_OP_MUL_MAT ||
+            ggml_get_op_params_i32(mm_had, 1) != GGML_HINT_SRC0_IS_HADAMARD ||
+            mm_had->type != GGML_TYPE_F32 ||
+            mm_had->src[1] != reshape_in || mm_had->src[0] == nullptr ||
+            mm_had->src[0]->type != GGML_TYPE_F32 ||
+            mm_had->src[0]->ne[0] != n_rot || mm_had->src[0]->ne[1] != n_rot ||
+            mm_had->src[0]->ne[2] != 1 || mm_had->src[0]->ne[3] != 1 ||
+            !ggml_is_contiguous(mm_had) || !ggml_are_same_shape(reshape_in, mm_had)) {
+            return false;
+        }
+        if (reshape_out->op != GGML_OP_RESHAPE || reshape_out->src[0] != mm_had ||
+            reshape_out->view_src != mm_had || reshape_out->view_offs != 0 ||
+            reshape_out->type != GGML_TYPE_F32 ||
+            !ggml_are_same_shape(prev, reshape_out) || !ggml_is_contiguous(reshape_out)) {
+            return false;
+        }
+        if (!mm_had->data || !reshape_out->data) {
+            return false;
+        }
+        return true;
+    };
+    const auto rms_norm_mul_rope_params_ok = [](const ggml_tensor * rms_norm,
+                                                const ggml_tensor * mul,
+                                                const ggml_tensor * rope,
+                                                bool                require_neox_q8_0_align) {
         const ggml_tensor * x = rms_norm->src[0];
         if (!x || x->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
             mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
             mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32 || rope->src[0] != mul) {
+            return false;
+        }
+        if ((mul->src[0] == rms_norm) == (mul->src[1] == rms_norm)) {
             return false;
         }
         if (x->nb[0] != sizeof(float) || rope->nb[0] != sizeof(float) ||
@@ -212,12 +311,13 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         }
 
         const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
-        if (!mul_w || !ggml_are_same_shape(x, mul) ||
+        if (!mul_w || !ggml_are_same_shape(x, rms_norm) || !ggml_are_same_shape(x, mul) ||
             mul_w->ne[0] != x->ne[0] || ggml_nrows(mul_w) != 1 || !ggml_is_contiguous(mul_w)) {
             return false;
         }
 
         if (!rope->src[1] || rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) ||
+            rope->src[1]->ne[0] < rope->ne[2] ||
             (rope->src[2] != nullptr && (rope->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope->src[2])))) {
             return false;
         }
@@ -231,18 +331,213 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
             n_offs + n_dims > x->ne[0] || !ggml_are_same_shape(x, rope)) {
             return false;
         }
-
-        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
-            if (!a || !b || !a->data || !b->data) {
+        if (rope->src[2] != nullptr && rope->src[2]->ne[0] < n_dims / 2) {
+            return false;
+        }
+        if (require_neox_q8_0_align) {
+            float eps = 0.0f;
+            memcpy(&eps, rms_norm->op_params, sizeof(float));
+            if (!(eps >= 0.0f) || mode != GGML_ROPE_TYPE_NEOX ||
+                (n_offs % 32) != 0 || ((n_dims / 2) % 32) != 0) {
                 return false;
             }
-            return ggml_backend_sycl_context::ranges_overlap(
-                a->data, ggml_backend_sycl_context::tensor_span_bytes(a),
-                b->data, ggml_backend_sycl_context::tensor_span_bytes(b));
-        };
-        const bool safe_inplace_x = rope->data == x->data &&
-            x->nb[0] == rope->nb[0] && x->nb[1] == rope->nb[1] &&
-            x->nb[2] == rope->nb[2] && x->nb[3] == rope->nb[3];
+        }
+        return true;
+    };
+
+    // ggml_can_fuse rejects GGML_OP_VIEW, GGML_OP_RESHAPE, and shape changes, so use subgraph checks
+    if (ops.size() == 8 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ROPE && ops.begin()[3] == GGML_OP_RESHAPE &&
+        ops.begin()[4] == GGML_OP_MUL_MAT && ops.begin()[5] == GGML_OP_RESHAPE &&
+        ops.begin()[6] == GGML_OP_VIEW && ops.begin()[7] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 7 })) {
+            return false;
+        }
+
+        const ggml_tensor * rms_norm    = cgraph->nodes[node_idx];
+        const ggml_tensor * mul         = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope        = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * reshape_in  = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * mm_had      = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * reshape_out = cgraph->nodes[node_idx + 5];
+        const ggml_tensor * view_2d     = cgraph->nodes[node_idx + 6];
+        const ggml_tensor * set_rows    = cgraph->nodes[node_idx + 7];
+
+        if (!rms_norm_mul_rope_params_ok(rms_norm, mul, rope, true)) {
+            return false;
+        }
+
+        const ggml_tensor * x = rms_norm->src[0];
+        if (x->ne[3] != 1 || x->ne[0] <= 0 || x->ne[0] > 512 || (x->ne[0] % 32) != 0 ||
+            (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0) {
+            return false;
+        }
+        if (!hadamard_chain_ok(rope, reshape_in, mm_had, reshape_out) ||
+            !kv_view_set_rows_q8_0_ok(reshape_out, view_2d, set_rows)) {
+            return false;
+        }
+
+        const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+        if (!x->data || !mul_w->data || !rope->src[1]->data ||
+            (rope->src[2] != nullptr && !rope->src[2]->data)) {
+            return false;
+        }
+        if (overlaps_target(set_rows, x) || overlaps_target(set_rows, mul_w) ||
+            overlaps_target(set_rows, rope->src[1]) || overlaps_target(set_rows, rope->src[2])) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ops.size() == 6 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ROPE && ops.begin()[3] == GGML_OP_RESHAPE &&
+        ops.begin()[4] == GGML_OP_MUL_MAT && ops.begin()[5] == GGML_OP_RESHAPE) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 5 })) {
+            return false;
+        }
+
+        const ggml_tensor * rms_norm    = cgraph->nodes[node_idx];
+        const ggml_tensor * mul         = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope        = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * reshape_in  = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * mm_had      = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * reshape_out = cgraph->nodes[node_idx + 5];
+
+        if (!rms_norm_mul_rope_params_ok(rms_norm, mul, rope, true)) {
+            return false;
+        }
+
+        const ggml_tensor * x = rms_norm->src[0];
+        if (x->ne[3] != 1 || x->ne[0] <= 0 || x->ne[0] > 512 || (x->ne[0] % 32) != 0 ||
+            (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0) {
+            return false;
+        }
+        if (!hadamard_chain_ok(rope, reshape_in, mm_had, reshape_out) ||
+            !ggml_are_same_shape(x, reshape_out)) {
+            return false;
+        }
+
+        const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+        if (!x->data || !mul_w->data || !rope->src[1]->data ||
+            (rope->src[2] != nullptr && !rope->src[2]->data)) {
+            return false;
+        }
+        const bool safe_inplace_x = same_layout(reshape_out, x);
+        if ((!safe_inplace_x && overlaps_target(reshape_out, x)) ||
+            overlaps_target(reshape_out, mul_w) ||
+            overlaps_target(reshape_out, rope->src[1]) ||
+            overlaps_target(reshape_out, rope->src[2])) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ops.size() == 5 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ROPE && ops.begin()[3] == GGML_OP_VIEW &&
+        ops.begin()[4] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 4 })) {
+            return false;
+        }
+
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * view_2d  = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 4];
+
+        if (!rms_norm_mul_rope_params_ok(rms_norm, mul, rope, true) ||
+            !kv_view_set_rows_q8_0_ok(rope, view_2d, set_rows)) {
+            return false;
+        }
+
+        const ggml_tensor * x     = rms_norm->src[0];
+        const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+        if (!x->data || !mul_w->data || !rope->src[1]->data) {
+            return false;
+        }
+        if (overlaps_target(set_rows, x) || overlaps_target(set_rows, mul_w) ||
+            overlaps_target(set_rows, rope->src[1]) || overlaps_target(set_rows, rope->src[2])) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ops.size() == 6 && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_RESHAPE &&
+        ops.begin()[2] == GGML_OP_MUL_MAT && ops.begin()[3] == GGML_OP_RESHAPE &&
+        ops.begin()[4] == GGML_OP_VIEW && ops.begin()[5] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 5 })) {
+            return false;
+        }
+
+        const ggml_tensor * rms_norm    = cgraph->nodes[node_idx];
+        const ggml_tensor * reshape_in  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * mm_had      = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * reshape_out = cgraph->nodes[node_idx + 3];
+        const ggml_tensor * view_2d     = cgraph->nodes[node_idx + 4];
+        const ggml_tensor * set_rows    = cgraph->nodes[node_idx + 5];
+        const ggml_tensor * x           = rms_norm->src[0];
+        float eps = 0.0f;
+        memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+        if (!x || !x->data || x->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            !(eps >= 0.0f) || x->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(x) ||
+            (x->nb[1] % sizeof(float)) != 0 || (x->nb[2] % sizeof(float)) != 0 ||
+            !ggml_are_same_shape(x, rms_norm) ||
+            x->ne[3] != 1 || x->ne[0] <= 0 || x->ne[0] > 512 || (x->ne[0] % 32) != 0) {
+            return false;
+        }
+        if (!hadamard_chain_ok(rms_norm, reshape_in, mm_had, reshape_out) ||
+            !kv_view_set_rows_q8_0_ok(reshape_out, view_2d, set_rows)) {
+            return false;
+        }
+        if (overlaps_target(set_rows, x)) {
+            return false;
+        }
+        return true;
+    }
+
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM &&
+        ops.begin()[1] == GGML_OP_VIEW && ops.begin()[2] == GGML_OP_SET_ROWS) {
+        if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2 })) {
+            return false;
+        }
+
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * view_2d  = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * set_rows = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * x        = rms_norm->src[0];
+        float eps = 0.0f;
+        memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+        if (!x || !x->data || x->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            !(eps >= 0.0f) || x->nb[0] != sizeof(float) || !ggml_is_contiguous_rows(x) ||
+            !ggml_are_same_shape(x, rms_norm) ||
+            !kv_view_set_rows_q8_0_ok(rms_norm, view_2d, set_rows)) {
+            return false;
+        }
+        if (overlaps_target(set_rows, x)) {
+            return false;
+        }
+        return true;
+    }
+
+    if (!ggml_can_fuse(cgraph, node_idx, ops)) {
+        return false;
+    }
+
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM &&
+        ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ROPE) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+
+        if (!rms_norm_mul_rope_params_ok(rms_norm, mul, rope, false)) {
+            return false;
+        }
+
+        const ggml_tensor * x              = rms_norm->src[0];
+        const ggml_tensor * mul_w          = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+        const bool          safe_inplace_x = same_layout(rope, x);
         if ((!safe_inplace_x && overlaps(rope, x)) ||
             overlaps(rope, mul_w) || overlaps(rope, rope->src[1]) || overlaps(rope, rope->src[2])) {
             return false;
@@ -250,14 +545,19 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return true;
     }
 
-    if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
-        if (ops.size() == 3 && ops.begin()[2] != GGML_OP_ADD) {
+    if ((ops.size() == 2 || ops.size() == 3 || ops.size() == 4) &&
+        ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {
+        if (ops.size() >= 3 && ops.begin()[2] != GGML_OP_ADD) {
+            return false;
+        }
+        if (ops.size() == 4 && ops.begin()[3] != GGML_OP_MUL) {
             return false;
         }
 
-        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
-        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
-        const ggml_tensor * add      = ops.size() == 3 ? cgraph->nodes[node_idx + 2] : nullptr;
+        const ggml_tensor * rms_norm  = cgraph->nodes[node_idx];
+        const ggml_tensor * mul       = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add       = ops.size() >= 3 ? cgraph->nodes[node_idx + 2] : nullptr;
+        const ggml_tensor * scale_mul = ops.size() == 4 ? cgraph->nodes[node_idx + 3] : nullptr;
 
         GGML_ASSERT(rms_norm->src[0]->type == GGML_TYPE_F32);
         GGML_ASSERT(rms_norm->type == GGML_TYPE_F32);
@@ -298,6 +598,25 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
 
             if (!ggml_is_contiguous(add->src[0]) || !ggml_is_contiguous_rows(add->src[1])) {
                 return false;
+            }
+
+            if (scale_mul != nullptr) {
+                if (scale_mul->src[0] != add && scale_mul->src[1] != add) {
+                    return false;
+                }
+                const ggml_tensor * scale_src = (scale_mul->src[0] == add) ? scale_mul->src[1] : scale_mul->src[0];
+                if (scale_mul->type != GGML_TYPE_F32 || !scale_src || scale_src->type != GGML_TYPE_F32 ||
+                    ggml_nelements(scale_src) != 1 || !ggml_is_contiguous(scale_src) ||
+                    !ggml_are_same_shape(add, scale_mul) || !ggml_is_contiguous_rows(scale_mul) ||
+                    !scale_mul->data || !scale_src->data) {
+                    return false;
+                }
+                const ggml_tensor * x = rms_norm->src[0];
+                if (overlaps(scale_mul, scale_src) || overlaps(scale_mul, mul_w) ||
+                    (!same_layout(scale_mul, x) && overlaps(scale_mul, x)) ||
+                    (!same_layout(scale_mul, add_w) && overlaps(scale_mul, add_w))) {
+                    return false;
+                }
             }
         }
 

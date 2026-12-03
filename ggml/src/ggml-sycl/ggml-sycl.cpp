@@ -7615,6 +7615,17 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             clear_pending_src1_caches(sycl_ctx);
         }
         if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL }, {})) {
+            ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 1]);
+            ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 2]);
+            ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 3]);
+            try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 4, cgraph->nodes[i + 3]);
+            ggml_sycl_op_rms_norm_fused_add(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3]);
+            finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i + 3);
+            i += 3;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD }, {})) {
             ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 1]);
             ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 2]);
@@ -7625,12 +7636,97 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
         if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+            for (int k = i + 1; k <= i + 7; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * set_rows = cgraph->nodes[i + 7];
+            ggml_sycl_rms_norm_mul_rope_fwht_set_rows_q8_0_fused(
+                *sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                cgraph->nodes[i + 4], cgraph->nodes[i + 5], cgraph->nodes[i + 6], set_rows);
+            for (int k = i; k <= i + 7; ++k) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            if (set_rows->view_src != nullptr) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, set_rows->view_src);
+            }
+            i += 7;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE }, {})) {
+            for (int k = i + 1; k <= i + 5; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * reshape_out = cgraph->nodes[i + 5];
+            ggml_sycl_rms_norm_mul_rope_fwht_fused(
+                *sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                cgraph->nodes[i + 4], reshape_out);
+            for (int k = i; k <= i + 5; ++k) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            if (reshape_out->view_src != nullptr) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, reshape_out->view_src);
+            }
+            i += 5;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+            for (int k = i + 1; k <= i + 4; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * set_rows = cgraph->nodes[i + 4];
+            ggml_sycl_rms_norm_mul_rope_set_rows_q8_0_fused(
+                *sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2], cgraph->nodes[i + 3], set_rows);
+            for (int k = i; k <= i + 4; ++k) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            if (set_rows->view_src != nullptr) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, set_rows->view_src);
+            }
+            i += 4;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
             ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ROPE }, {})) {
             ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 1]);
             ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 2]);
             ggml_sycl_rms_norm_mul_rope_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2]);
             for (int k = i; k <= i + 2; ++k) {
                 invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            i += 2;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_RESHAPE, GGML_OP_MUL_MAT, GGML_OP_RESHAPE, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+            for (int k = i + 1; k <= i + 5; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * set_rows = cgraph->nodes[i + 5];
+            ggml_sycl_rms_norm_fwht_set_rows_q8_0_fused(
+                *sycl_ctx, node, cgraph->nodes[i + 2], cgraph->nodes[i + 3], cgraph->nodes[i + 4], set_rows);
+            for (int k = i; k <= i + 5; ++k) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            if (set_rows->view_src != nullptr) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, set_rows->view_src);
+            }
+            i += 5;
+            continue;
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_VIEW, GGML_OP_SET_ROWS }, {})) {
+            ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 1]);
+            ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[i + 2]);
+            ggml_tensor * set_rows = cgraph->nodes[i + 2];
+            ggml_sycl_rms_norm_set_rows_q8_0_fused(*sycl_ctx, node, cgraph->nodes[i + 1], set_rows);
+            for (int k = i; k <= i + 2; ++k) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, cgraph->nodes[k]);
+            }
+            if (set_rows->view_src != nullptr) {
+                invalidate_src1_caches_if_overlaps(sycl_ctx, set_rows->view_src);
             }
             i += 2;
             continue;

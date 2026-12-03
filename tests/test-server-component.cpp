@@ -2353,6 +2353,17 @@ static void test_speculative_tree_wor_invariance(testing & t) {
             { { 0, 0.0f, 0.55f }, { 1, 0.0f, 0.20f }, { 2, 0.0f, 0.10f },
               { 3, 0.0f, 0.08f }, { 4, 0.0f, 0.05f }, { 5, 0.0f, 0.02f } },
         },
+        {
+            "regime4_sub_c2_b3_m11_100_t22c",
+            11, 3,
+            { true, 100, 1.0f },
+            { { 0, 0.0f, 0.68f }, { 1, 0.0f, 0.14f }, { 2, 0.0f, 0.08f },
+              { 3, 0.0f, 0.05f }, { 4, 0.0f, 0.03f }, { 5, 0.0f, 0.02f } },
+            { { 0, 0.0f, 0.58f }, { 1, 0.0f, 0.19f }, { 2, 0.0f, 0.11f },
+              { 3, 0.0f, 0.06f }, { 4, 0.0f, 0.04f }, { 5, 0.0f, 0.02f } },
+            { { 0, 0.0f, 0.65f }, { 1, 0.0f, 0.17f }, { 2, 0.0f, 0.09f },
+              { 3, 0.0f, 0.05f }, { 4, 0.0f, 0.03f }, { 5, 0.0f, 0.01f } },
+        },
     };
 
     constexpr int n_trials = 200000;
@@ -2662,6 +2673,189 @@ static void test_speculative_tree_t32_wide(testing & t) {
     }
 }
 
+static void test_speculative_tree_sub_c2(testing & t) {
+    const common_speculative_tree_ev_params ev_sub_c2 = { true, 100, 1.0f };
+    const common_speculative_tree_ev_params ev_off    = { false, 100, 1.0f };
+
+    // Deterministic BEST_FIRST at ctx_pos=100 (< 4k): Sub-C2 stops q_max=0.65 <= 7 drafts, lets q_max=0.96 reach 11
+    {
+        auto make_det_chain_eval = [](float q_max) {
+            return [q_max](const std::vector<int32_t> & frontier, int32_t step,
+                           std::vector<std::vector<common_speculative_tree_cand>> & out_top) {
+                out_top.resize(frontier.size());
+                for (size_t j = 0; j < frontier.size(); ++j) {
+                    const llama_token base = (llama_token) (3000 + step * 32 + (int) j * 4);
+                    out_top[j] = { { base, q_max } };
+                }
+                return true;
+            };
+        };
+
+        // Use low tree_p_min (0.005) so weak chains reach drafted=7 instead of stopping early on cumulative threshold
+        common_speculative_tree tree_weak_off;
+        const bool ok_weak_off = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                0.005f, 0.75f, 0.005f, 0.005f, 0.005f,
+                make_det_chain_eval(0.65f), tree_weak_off, nullptr, 0, nullptr, 0, &ev_off);
+        t.assert_true("det sub_c2 disabled q_max=0.65 builds", ok_weak_off);
+        t.assert_equal("det sub_c2 disabled q_max=0.65 reaches 11 drafts", (size_t) 12, tree_weak_off.nodes.size());
+
+        common_speculative_tree tree_weak;
+        const bool ok_weak = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                0.005f, 0.75f, 0.005f, 0.005f, 0.005f,
+                make_det_chain_eval(0.65f), tree_weak, nullptr, 0, nullptr, 0, &ev_sub_c2);
+        t.assert_true("det sub_c2 q_max=0.65 builds", ok_weak);
+        t.assert_true("det sub_c2 q_max=0.65 stops <= 7 drafts", tree_weak.nodes.size() <= 8);
+
+        common_speculative_tree tree_mod_off;
+        const bool ok_mod_off = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                make_det_chain_eval(0.86f), tree_mod_off, nullptr, 0, nullptr, 0, &ev_off);
+        t.assert_true("det sub_c2 disabled q_max=0.86 builds", ok_mod_off);
+        t.assert_equal("det sub_c2 disabled q_max=0.86 reaches 11 drafts", (size_t) 12, tree_mod_off.nodes.size());
+
+        common_speculative_tree tree_mod;
+        const bool ok_mod = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                make_det_chain_eval(0.86f), tree_mod, nullptr, 0, nullptr, 0, &ev_sub_c2);
+        t.assert_true("det sub_c2 q_max=0.86 builds", ok_mod);
+        t.assert_true("det sub_c2 q_max=0.86 stops <= 8 nodes", tree_mod.nodes.size() <= 8);
+        t.assert_equal("det sub_c2 q_max=0.86 stops at 7 drafts", (size_t) 8, tree_mod.nodes.size());
+
+        common_speculative_tree tree_sharp;
+        const bool ok_sharp = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                make_det_chain_eval(0.96f), tree_sharp, nullptr, 0, nullptr, 0, &ev_sub_c2);
+        t.assert_true("det sub_c2 q_max=0.96 builds", ok_sharp);
+        t.assert_equal("det sub_c2 q_max=0.96 crosses n=8 to 11 drafts", (size_t) 12, tree_sharp.nodes.size());
+    }
+
+    // Probabilistic at ctx_pos=100 (< 4k): Sub-C2 stops q_max=0.65 <= 7 drafts, lets q_max=0.96 reach 11
+    {
+        auto make_prob_eval = [](float q_max) {
+            return [q_max](const std::vector<int32_t> & frontier, int32_t step,
+                           std::vector<std::vector<llama_token_data>> & out_q) {
+                out_q.resize(frontier.size());
+                for (size_t j = 0; j < frontier.size(); ++j) {
+                    const llama_token base = (llama_token) (4000 + step * 32 + (int) j * 4);
+                    out_q[j] = { { base, 2.0f, q_max }, { base + 1, 0.0f, 1.0f - q_max } };
+                }
+                return true;
+            };
+        };
+
+        int n_weak_root_top = 0;
+        for (uint32_t seed = 0; seed < 16; ++seed) {
+            common_speculative_tree tree_weak;
+            std::mt19937 rng(seed);
+            const bool ok_weak = common_speculative_build_tree_probabilistic(
+                    10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                    make_prob_eval(0.65f), rng, tree_weak, nullptr, 0, nullptr, 0, &ev_sub_c2);
+            t.assert_true("prob sub_c2 q_max=0.65 builds", ok_weak);
+            if (tree_weak.nodes.size() > 1 && tree_weak.nodes[1].tok == 4000) {
+                n_weak_root_top++;
+                t.assert_true("prob sub_c2 q_max=0.65 chain stops <= 7 drafts", tree_weak.nodes.size() <= 8);
+
+                common_speculative_tree tree_off;
+                std::mt19937 rng_off(seed);
+                const bool ok_off = common_speculative_build_tree_probabilistic(
+                        10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                        make_prob_eval(0.65f), rng_off, tree_off, nullptr, 0, nullptr, 0, &ev_off);
+                t.assert_true("prob sub_c2 disabled q_max=0.65 builds", ok_off);
+                t.assert_equal("prob sub_c2 disabled q_max=0.65 reaches 11 drafts", (size_t) 12, tree_off.nodes.size());
+            }
+        }
+        t.assert_true("prob sub_c2 q_max=0.65 found top-root seeds", n_weak_root_top >= 1);
+
+        bool found_sharp_11 = false;
+        for (uint32_t seed = 0; seed < 32; ++seed) {
+            common_speculative_tree tree_sharp;
+            std::mt19937 rng(seed);
+            const bool ok_sharp = common_speculative_build_tree_probabilistic(
+                    10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                    make_prob_eval(0.96f), rng, tree_sharp, nullptr, 0, nullptr, 0, &ev_sub_c2);
+            t.assert_true("prob sub_c2 q_max=0.96 builds", ok_sharp);
+            bool all_top = tree_sharp.nodes.size() > 1;
+            for (size_t u = 1; u < tree_sharp.nodes.size(); ++u) {
+                if (tree_sharp.nodes[u].step_p < 0.90f) {
+                    all_top = false;
+                    break;
+                }
+            }
+            if (all_top) {
+                t.assert_equal("prob sub_c2 q_max=0.96 chain crosses n=8 to 11 drafts", (size_t) 12, tree_sharp.nodes.size());
+                found_sharp_11 = true;
+                break;
+            }
+        }
+        t.assert_true("prob sub_c2 q_max=0.96 found top-mode seed", found_sharp_11);
+
+        auto make_prob_tail_eval = [](float q_max) {
+            const float tail_p = (1.0f - q_max) * 0.25f;
+            return [q_max, tail_p](const std::vector<int32_t> & frontier, int32_t step,
+                                   std::vector<std::vector<llama_token_data>> & out_q) {
+                out_q.resize(frontier.size());
+                for (size_t j = 0; j < frontier.size(); ++j) {
+                    const llama_token base = (llama_token) (4000 + step * 32 + (int) j * 8);
+                    out_q[j] = {
+                        { base,     2.0f, q_max },
+                        { base + 1, 0.0f, tail_p },
+                        { base + 2, 0.0f, tail_p },
+                        { base + 3, 0.0f, tail_p },
+                        { base + 4, 0.0f, tail_p },
+                    };
+                }
+                return true;
+            };
+        };
+
+        int n_mod_root_top = 0;
+        bool found_mod_top_8 = false;
+        for (uint32_t seed = 0; seed < 32; ++seed) {
+            common_speculative_tree tree_mod;
+            std::mt19937 rng(seed);
+            const bool ok_mod = common_speculative_build_tree_probabilistic(
+                    10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                    make_prob_tail_eval(0.86f), rng, tree_mod, nullptr, 0, nullptr, 0, &ev_sub_c2);
+            t.assert_true("prob sub_c2 q_max=0.86 builds", ok_mod);
+            if (tree_mod.nodes.size() > 1 && tree_mod.nodes[1].tok == 4000) {
+                n_mod_root_top++;
+                t.assert_true("prob sub_c2 q_max=0.86 chain stops <= 8 nodes", tree_mod.nodes.size() <= 8);
+                t.assert_equal("prob sub_c2 q_max=0.86 chain stops at 7 drafts", (size_t) 8, tree_mod.nodes.size());
+
+                bool all_top = true;
+                for (size_t u = 1; u < tree_mod.nodes.size(); ++u) {
+                    if (tree_mod.nodes[u].step_p < 0.80f) {
+                        all_top = false;
+                        break;
+                    }
+                }
+                if (all_top && !found_mod_top_8) {
+                    common_speculative_tree tree_off;
+                    std::mt19937 rng_off(seed);
+                    const bool ok_off = common_speculative_build_tree_probabilistic(
+                            10, /*max_draft=*/ 11, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                            make_prob_tail_eval(0.86f), rng_off, tree_off, nullptr, 0, nullptr, 0, &ev_off);
+                    t.assert_true("prob sub_c2 disabled q_max=0.86 builds", ok_off);
+                    t.assert_equal("prob sub_c2 disabled q_max=0.86 reaches 11 drafts", (size_t) 12, tree_off.nodes.size());
+                    found_mod_top_8 = true;
+                }
+            }
+        }
+        t.assert_true("prob sub_c2 q_max=0.86 found top-root seeds", n_mod_root_top >= 1);
+        t.assert_true("prob sub_c2 q_max=0.86 found all-top seed stopped at 8", found_mod_top_8);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -2707,6 +2901,7 @@ int main(int argc, char ** argv) {
     t.test("speculative_tree_wor_invariance", test_speculative_tree_wor_invariance);
     t.test("speculative_tree_48k_sub_b_c", test_speculative_tree_48k_sub_b_c);
     t.test("speculative_tree_t32_wide", test_speculative_tree_t32_wide);
+    t.test("speculative_tree_sub_c2", test_speculative_tree_sub_c2);
 
     const int res = t.summary();
     llama_backend_free();
