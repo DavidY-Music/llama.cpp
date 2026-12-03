@@ -365,8 +365,10 @@ struct server_slot {
 
     void clear_tree_seqs() {
         spec_tree.nodes.clear();
-        spec_tree.max_branches = 1;
-        spec_tree.n_dft_steps  = 0;
+        spec_tree.node_q.clear();
+        spec_tree.max_branches  = 1;
+        spec_tree.n_dft_steps   = 0;
+        spec_tree.probabilistic = false;
         if (tree_max_branches > 1 && ctx_tgt != nullptr) {
             llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
             if (mem_tgt != nullptr) {
@@ -1495,8 +1497,6 @@ private:
             } else if (params_base.n_batch < params_base.speculative.tree_verify_max) {
                 ineligible_reason = string_format("n_batch=%d < tree_verify_max=%d",
                         params_base.n_batch, params_base.speculative.tree_verify_max);
-            } else if (params_base.speculative.draft.probabilistic) {
-                ineligible_reason = "probabilistic draft sampling is enabled";
             }
 
             if (!ineligible_reason.empty()) {
@@ -1515,10 +1515,11 @@ private:
                     params_base.kv_unified                    = true;
                     params_base.speculative.tree_max_branches = req_branches;
                     apply_output_limits();
-                    SRV_INF("tree MTP enabled (strategy=%d, branches=%d, verify_max=%d, kv_unified=%s, swa_full=%s)\n",
+                    SRV_INF("tree MTP enabled (strategy=%d, branches=%d, verify_max=%d, kv_unified=%s, swa_full=%s, probabilistic=%s)\n",
                             (int) desired_tree_strategy, req_branches, params_base.speculative.tree_verify_max,
                             params_base.kv_unified ? "true" : "false",
-                            params_base.swa_full ? "true" : "false");
+                            params_base.swa_full ? "true" : "false",
+                            params_base.speculative.draft.probabilistic ? "true" : "false");
                 } else {
                     SRV_WRN("tree MTP VRAM headroom check failed (%s); falling back to linear MTP\n", headroom_reason.c_str());
                     downgrade_tree_to_linear();
@@ -4268,8 +4269,10 @@ private:
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
                         slot.spec_tree.nodes.clear();
-                        slot.spec_tree.max_branches = 1;
-                        slot.spec_tree.n_dft_steps  = 0;
+                        slot.spec_tree.node_q.clear();
+                        slot.spec_tree.max_branches  = 1;
+                        slot.spec_tree.n_dft_steps   = 0;
+                        slot.spec_tree.probabilistic = false;
 
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
@@ -5334,46 +5337,64 @@ private:
                 auto spec_i_batch = std::move(slot.spec_i_batch);
                 GGML_ASSERT(spec_i_batch.size() == n_nodes);
 
-                std::vector<std::vector<int32_t>> children(n_nodes);
-                for (size_t u = 1; u < n_nodes; ++u) {
-                    const int32_t p = nodes[u].parent;
-                    GGML_ASSERT(p >= 0 && (size_t) p < u);
-                    children[p].push_back((int32_t) u);
-                }
-
                 std::vector<llama_token> accepted;
                 std::vector<int32_t> accepted_batch_idx;
-                accepted.reserve(n_nodes);
-                accepted_batch_idx.reserve(n_nodes);
 
-                int32_t cur = 0;
                 llama_seq_id win_seq = slot.id;
                 int32_t win_verify_node = 0;
 
-                while (true) {
-                    const int32_t b_idx = spec_i_batch[cur] - off;
-                    const llama_token t = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, b_idx);
-                    common_sampler_accept(slot.smpl.get(), t, true);
-                    accepted.push_back(t);
-                    accepted_batch_idx.push_back(b_idx);
-
-                    if (llama_vocab_is_eog(vocab, t)) {
-                        break;
+                if (slot.spec_tree.probabilistic && slot.use_spec_rejection()) {
+                    std::vector<int> idxs(n_nodes);
+                    std::vector<llama_token> node_tok(n_nodes);
+                    std::vector<int32_t> node_parent(n_nodes);
+                    for (size_t u = 0; u < n_nodes; ++u) {
+                        idxs[u]        = spec_i_batch[u] - off;
+                        node_tok[u]    = nodes[u].tok;
+                        node_parent[u] = nodes[u].parent;
+                    }
+                    auto tres = common_sampler_sample_and_accept_tree_rejection(
+                            slot.smpl.get(), slot.ctx_tgt, idxs, node_tok, node_parent, slot.spec_tree.node_q);
+                    accepted           = std::move(tres.accepted);
+                    accepted_batch_idx = std::move(tres.accepted_batch_idx);
+                    win_verify_node    = tres.win_verify_node;
+                    win_seq            = slot.id + nodes[win_verify_node].primary_seq;
+                } else {
+                    std::vector<std::vector<int32_t>> children(n_nodes);
+                    for (size_t u = 1; u < n_nodes; ++u) {
+                        const int32_t p = nodes[u].parent;
+                        GGML_ASSERT(p >= 0 && (size_t) p < u);
+                        children[p].push_back((int32_t) u);
                     }
 
-                    int32_t matched = -1;
-                    for (const int32_t c : children[cur]) {
-                        if (nodes[c].tok == t) {
-                            matched = c;
+                    accepted.reserve(n_nodes);
+                    accepted_batch_idx.reserve(n_nodes);
+
+                    int32_t cur = 0;
+                    while (true) {
+                        const int32_t b_idx = spec_i_batch[cur] - off;
+                        const llama_token t = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, b_idx);
+                        common_sampler_accept(slot.smpl.get(), t, true);
+                        accepted.push_back(t);
+                        accepted_batch_idx.push_back(b_idx);
+
+                        if (llama_vocab_is_eog(vocab, t)) {
                             break;
                         }
+
+                        int32_t matched = -1;
+                        for (const int32_t c : children[cur]) {
+                            if (nodes[c].tok == t) {
+                                matched = c;
+                                break;
+                            }
+                        }
+                        if (matched < 0) {
+                            break;
+                        }
+                        cur = matched;
+                        win_seq = slot.id + nodes[cur].primary_seq;
+                        win_verify_node = cur;
                     }
-                    if (matched < 0) {
-                        break;
-                    }
-                    cur = matched;
-                    win_seq = slot.id + nodes[cur].primary_seq;
-                    win_verify_node = cur;
                 }
 
                 const size_t n_draft_acc = accepted.size() - 1;
@@ -5422,8 +5443,10 @@ private:
                 }
 
                 slot.spec_tree.nodes.clear();
-                slot.spec_tree.max_branches = 1;
-                slot.spec_tree.n_dft_steps  = 0;
+                slot.spec_tree.node_q.clear();
+                slot.spec_tree.max_branches  = 1;
+                slot.spec_tree.n_dft_steps   = 0;
+                slot.spec_tree.probabilistic = false;
 
                 slot.prompt.tokens.insert({ accepted.begin(), accepted.end() - 1 });
                 slot.sampled = accepted.back();

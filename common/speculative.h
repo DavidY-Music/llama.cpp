@@ -4,6 +4,7 @@
 #include "common.h"
 
 #include <functional>
+#include <random>
 #include <vector>
 
 struct common_speculative;
@@ -70,6 +71,14 @@ struct common_speculative_tree {
     std::vector<common_speculative_tree_node> nodes; // node 0 = root (id_last)
     int32_t max_branches = 1;                        // 1..3 active branches in this tree
     int32_t n_dft_steps  = 0;                        // frontier steps executed
+    bool    probabilistic = false;
+    std::vector<std::vector<llama_token_data>> node_q;
+};
+
+struct common_speculative_tree_ev_params {
+    bool      enabled  = true;
+    llama_pos ctx_pos  = 0;
+    float     req_temp = 1.0f;
 };
 
 struct common_speculative_tree_cand {
@@ -81,6 +90,11 @@ using common_speculative_tree_eval_fn = std::function<bool(
     const std::vector<int32_t> & frontier,
     int32_t step,
     std::vector<std::vector<common_speculative_tree_cand>> & out_top)>;
+
+using common_speculative_tree_q_eval_fn = std::function<bool(
+    const std::vector<int32_t> & frontier,
+    int32_t step,
+    std::vector<std::vector<llama_token_data>> & out_q)>;
 
 // build a speculative draft tree using a caller-supplied frontier evaluator
 bool common_speculative_build_tree(
@@ -98,7 +112,22 @@ bool common_speculative_build_tree(
     common_speculative_tree & out_tree,
     std::vector<int32_t> * out_in_h_rows = nullptr,
     int32_t root_h_row = 0,
-    const int32_t (*scratch_bank)[3] = nullptr);
+    const int32_t (*scratch_bank)[3] = nullptr,
+    const common_speculative_tree_ev_params * ev_params = nullptr);
+
+// build a probabilistic speculative draft tree using without-replacement root sampling
+bool common_speculative_build_tree_probabilistic(
+    llama_token root_tok,
+    int32_t max_draft,
+    int32_t n_min,
+    int32_t eff_branches,
+    const common_speculative_tree_q_eval_fn & eval_q_fn,
+    std::mt19937 & rng,
+    common_speculative_tree & out_tree,
+    std::vector<int32_t> * out_in_h_rows = nullptr,
+    int32_t root_h_row = 0,
+    const int32_t (*scratch_bank)[3] = nullptr,
+    const common_speculative_tree_ev_params * ev_params = nullptr);
 
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations

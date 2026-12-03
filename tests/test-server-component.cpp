@@ -1935,6 +1935,260 @@ static void test_tier2_calibration_and_unbranched_commit(testing & t) {
     }
 }
 
+static void test_speculative_tree_t22c(testing & t) {
+    auto build_linear_tree = [](float step_p, int32_t max_draft, const common_speculative_tree_ev_params * ev_params,
+                                common_speculative_tree & out_tree) {
+        return common_speculative_build_tree(
+            COMMON_SPECULATIVE_TREE_BEST_FIRST,
+            /*root_tok=*/ 10, max_draft, /*n_min=*/ 0, /*eff_branches=*/ 3,
+            /*tree_p_min=*/ 0.12f, /*tree_fork_p0_max=*/ 0.75f,
+            /*tree_fork_p1_min=*/ 0.12f, /*tree_branch_p_min=*/ 0.30f, /*tree_linear_p_min=*/ 0.35f,
+            [step_p](const std::vector<int32_t> & frontier, int32_t step,
+                     std::vector<std::vector<common_speculative_tree_cand>> & out_top) {
+                out_top.resize(frontier.size());
+                out_top[0] = { { (llama_token) (100 + step), step_p } };
+                return true;
+            },
+            out_tree, nullptr, 0, nullptr, ev_params);
+    };
+
+    // Bypassed when ctx_pos < 4096 or disabled
+    for (llama_pos ctx_pos : { (llama_pos) 2048, (llama_pos) 4095 }) {
+        common_speculative_tree tree;
+        const common_speculative_tree_ev_params ev_low = { true, ctx_pos, 1.0f };
+        t.assert_true("t22c bypassed below 4k built", build_linear_tree(0.76f, 7, &ev_low, tree));
+        t.assert_equal("t22c bypassed below 4k node count", (size_t) 8, tree.nodes.size());
+        t.assert_equal("t22c bypassed below 4k steps", 7, tree.n_dft_steps);
+        t.assert_true("deterministic tree clears probabilistic flag", !tree.probabilistic && tree.node_q.size() == 8);
+    }
+    {
+        common_speculative_tree tree;
+        const common_speculative_tree_ev_params ev_off = { false, 49152, 1.0f };
+        t.assert_true("t22c disabled built", build_linear_tree(0.76f, 7, &ev_off, tree));
+        t.assert_equal("t22c disabled node count", (size_t) 8, tree.nodes.size());
+    }
+
+    // Sub-C at 48k and 128k: pre-step and post-step truncate weak tails at verify_n = 6 while preserving strong chains
+    for (llama_pos ctx_pos : { (llama_pos) 49152, (llama_pos) 131072 }) {
+        {
+            common_speculative_tree tree_pre_cap;
+            const common_speculative_tree_ev_params ev = { true, ctx_pos, 0.0f };
+            t.assert_true("sub_c weak pre-cliff built", build_linear_tree(0.78f, 7, &ev, tree_pre_cap));
+            t.assert_equal("sub_c weak pre-cliff caps at verify_n=6", (size_t) 6, tree_pre_cap.nodes.size());
+            t.assert_equal("sub_c weak pre-cliff skips step 5 eval", 5, tree_pre_cap.n_dft_steps);
+        }
+        {
+            common_speculative_tree tree_post_cap;
+            const common_speculative_tree_ev_params ev = { true, ctx_pos, 0.0f };
+            const bool ok = common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, 7, 0, 3, 0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                [](const std::vector<int32_t> & frontier, int32_t step,
+                   std::vector<std::vector<common_speculative_tree_cand>> & out_top) {
+                    out_top.resize(frontier.size());
+                    const float p = (step < 5) ? 0.85f : 0.35f;
+                    out_top[0] = { { (llama_token) (200 + step), p } };
+                    return true;
+                },
+                tree_post_cap, nullptr, 0, nullptr, &ev);
+            t.assert_true("sub_c weak post-cliff built", ok);
+            t.assert_equal("sub_c weak post-cliff caps at verify_n=6", (size_t) 6, tree_post_cap.nodes.size());
+            t.assert_equal("sub_c weak post-cliff ran step 5 eval", 6, tree_post_cap.n_dft_steps);
+        }
+        {
+            common_speculative_tree tree_strong;
+            const common_speculative_tree_ev_params ev_greedy = { true, ctx_pos, 0.0f };
+            t.assert_true("sub_c strong greedy built", build_linear_tree(0.96f, 7, &ev_greedy, tree_strong));
+            t.assert_equal("sub_c strong greedy keeps full 8 nodes", (size_t) 8, tree_strong.nodes.size());
+
+            common_speculative_tree tree_strong_samp;
+            const common_speculative_tree_ev_params ev_samp = { true, ctx_pos, 1.0f };
+            t.assert_true("sub_c strong sampled built", build_linear_tree(0.98f, 7, &ev_samp, tree_strong_samp));
+            t.assert_equal("sub_c strong sampled keeps full 8 nodes", (size_t) 8, tree_strong_samp.nodes.size());
+        }
+    }
+
+    // Sub-B inactive when req_temp = 0.0f and active when req_temp = 1.0f
+    {
+        auto eval_decay = [](const std::vector<int32_t> & frontier, int32_t step,
+                             std::vector<std::vector<common_speculative_tree_cand>> & out_top) {
+            static constexpr float step_ps[5] = { 0.80f, 0.50f, 0.40f, 0.90f, 0.90f };
+            out_top.resize(frontier.size());
+            out_top[0] = { { (llama_token) (300 + step), step_ps[step] } };
+            return true;
+        };
+
+        common_speculative_tree tree_greedy;
+        const common_speculative_tree_ev_params ev_greedy = { true, 49152, 0.0f };
+        t.assert_true("sub_b inactive greedy built", common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 5, 0, 3, 0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                eval_decay, tree_greedy, nullptr, 0, nullptr, &ev_greedy));
+        t.assert_equal("sub_b inactive greedy drafts all 5 tokens", (size_t) 6, tree_greedy.nodes.size());
+        t.assert_equal("sub_b inactive greedy executes 5 steps", 5, tree_greedy.n_dft_steps);
+
+        common_speculative_tree tree_samp;
+        const common_speculative_tree_ev_params ev_samp = { true, 49152, 1.0f };
+        t.assert_true("sub_b active sampled built", common_speculative_build_tree(
+                COMMON_SPECULATIVE_TREE_BEST_FIRST,
+                10, /*max_draft=*/ 5, 0, 3, 0.12f, 0.75f, 0.12f, 0.30f, 0.35f,
+                eval_decay, tree_samp, nullptr, 0, nullptr, &ev_samp));
+        t.assert_equal("sub_b active sampled stops before step 3", (size_t) 4, tree_samp.nodes.size());
+        t.assert_equal("sub_b active sampled executes 3 steps", 3, tree_samp.n_dft_steps);
+    }
+}
+
+static void test_speculative_tree_probabilistic(testing & t) {
+    auto validate_prob_tree = [&](const std::string & label,
+                                  const common_speculative_tree & tree,
+                                  size_t exp_nodes,
+                                  int32_t exp_branches,
+                                  int32_t exp_steps) {
+        t.assert_true(label + " probabilistic flag", tree.probabilistic);
+        t.assert_equal(label + " node count", exp_nodes, tree.nodes.size());
+        t.assert_equal(label + " node_q size", tree.nodes.size(), tree.node_q.size());
+        t.assert_equal(label + " max_branches", exp_branches, tree.max_branches);
+        t.assert_equal(label + " n_dft_steps", exp_steps, tree.n_dft_steps);
+        t.assert_equal(label + " root seq_mask", (1u << exp_branches) - 1u, tree.nodes[0].seq_mask);
+        t.assert_equal(label + " root primary_seq", 0, tree.nodes[0].primary_seq);
+
+        std::vector<std::vector<int32_t>> children(tree.nodes.size());
+        for (size_t u = 1; u < tree.nodes.size(); ++u) {
+            const int32_t p = tree.nodes[u].parent;
+            t.assert_true(label + " valid parent", p >= 0 && (size_t) p < u);
+            t.assert_equal(label + " ancestor closure",
+                    tree.nodes[u].seq_mask, tree.nodes[p].seq_mask & tree.nodes[u].seq_mask);
+            children[p].push_back((int32_t) u);
+        }
+        for (size_t u = 0; u < tree.nodes.size(); ++u) {
+            if (children[u].empty()) {
+                t.assert_true(label + " leaf has empty node_q", tree.node_q[u].empty());
+            } else {
+                t.assert_true(label + " internal node has non-empty node_q", !tree.node_q[u].empty());
+                for (size_t i = 0; i < children[u].size(); ++i) {
+                    for (size_t j = i + 1; j < children[u].size(); ++j) {
+                        t.assert_true(label + " distinct siblings",
+                                tree.nodes[children[u][i]].tok != tree.nodes[children[u][j]].tok);
+                    }
+                }
+            }
+        }
+    };
+
+    auto make_chain_q = [](const std::vector<llama_token_data> & q0) {
+        return [q0](const std::vector<int32_t> & frontier, int32_t step,
+                    std::vector<std::vector<llama_token_data>> & out_q) -> bool {
+            out_q.resize(frontier.size());
+            if (step == 0) {
+                out_q[0] = q0;
+            } else {
+                const llama_token base = (llama_token) (1000 + step * 10);
+                out_q[0] = { { base, 2.0f, 0.85f }, { base + 1, 0.2f, 0.15f } };
+            }
+            return true;
+        };
+    };
+
+    // q0(x1) >= 0.55 produces [7]
+    {
+        const std::vector<llama_token_data> q0 = {
+            { 100, 1.5f, 0.70f },
+            { 101, 0.3f, 0.20f },
+            { 102, -0.4f, 0.10f },
+        };
+        common_speculative_tree tree;
+        bool picked_100 = false;
+        for (uint32_t seed = 0; seed < 64; ++seed) {
+            std::mt19937 rng(seed);
+            const bool ok = common_speculative_build_tree_probabilistic(
+                    10, /*max_draft=*/ 7, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                    make_chain_q(q0), rng, tree);
+            t.assert_true("prob tree q0>=0.55 builds", ok);
+            if (tree.nodes.size() > 1 && tree.nodes[1].tok == 100) {
+                picked_100 = true;
+                break;
+            }
+        }
+        t.assert_true("found seed drawing tok 100 first", picked_100);
+        validate_prob_tree("prob_[7]", tree, 8, 1, 7);
+    }
+
+    // 0.30 <= q0(x1) < 0.55 produces [6, 1]
+    {
+        const std::vector<llama_token_data> q0 = {
+            { 200, 1.0f, 0.50f },
+            { 201, 1.0f, 0.50f },
+        };
+        common_speculative_tree tree;
+        std::mt19937 rng(42);
+        t.assert_true("prob tree [6, 1] builds", common_speculative_build_tree_probabilistic(
+                10, /*max_draft=*/ 7, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                make_chain_q(q0), rng, tree));
+        validate_prob_tree("prob_[6,1]", tree, 8, 2, 6);
+    }
+
+    // q0(x1) < 0.30 produces [5, 1, 1]
+    {
+        const std::vector<llama_token_data> q0 = {
+            { 300, 0.0f, 0.25f },
+            { 301, 0.0f, 0.25f },
+            { 302, 0.0f, 0.25f },
+            { 303, 0.0f, 0.25f },
+        };
+        common_speculative_tree tree;
+        std::mt19937 rng(99);
+        t.assert_true("prob tree [5, 1, 1] builds", common_speculative_build_tree_probabilistic(
+                10, /*max_draft=*/ 7, /*n_min=*/ 0, /*eff_branches=*/ 3,
+                make_chain_q(q0), rng, tree));
+        validate_prob_tree("prob_[5,1,1]", tree, 8, 3, 5);
+    }
+
+    // Sub-C cliff truncation in probabilistic builder at ctx_pos = 131072 vs bypassed at 4095
+    {
+        const std::vector<llama_token_data> q0 = { { 400, 5.0f, 1.0f } };
+        common_speculative_tree tree_128k;
+        std::mt19937 rng_a(7);
+        const common_speculative_tree_ev_params ev_128k = { true, 131072, 1.0f };
+        t.assert_true("prob tree 128k builds", common_speculative_build_tree_probabilistic(
+                10, 7, 0, 3, make_chain_q(q0), rng_a, tree_128k, nullptr, 0, nullptr, &ev_128k));
+        validate_prob_tree("prob_128k_cliff", tree_128k, 6, 1, 5);
+
+        common_speculative_tree tree_low;
+        std::mt19937 rng_b(7);
+        const common_speculative_tree_ev_params ev_low = { true, 4095, 1.0f };
+        t.assert_true("prob tree <4k builds", common_speculative_build_tree_probabilistic(
+                10, 7, 0, 3, make_chain_q(q0), rng_b, tree_low, nullptr, 0, nullptr, &ev_low));
+        validate_prob_tree("prob_low_bypass", tree_low, 8, 1, 7);
+    }
+
+    // Invalid arguments and failure clear out_tree
+    {
+        common_speculative_tree tree;
+        std::vector<int32_t> in_h_rows = { 1, 2 };
+        std::mt19937 rng(1);
+        t.assert_true("eff_branches=0 returns false", !common_speculative_build_tree_probabilistic(
+                10, 7, 0, 0, make_chain_q({ { 1, 0.0f, 1.0f } }), rng, tree, &in_h_rows));
+        t.assert_true("failure clears tree and in_h_rows",
+                tree.nodes.empty() && tree.node_q.empty() && in_h_rows.empty() && !tree.probabilistic);
+
+        const bool fail_step1 = common_speculative_build_tree_probabilistic(
+                10, 7, 0, 3,
+                [](const std::vector<int32_t> &, int32_t step,
+                   std::vector<std::vector<llama_token_data>> & out_q) {
+                    if (step == 1) {
+                        return false;
+                    }
+                    out_q = { { { 500, 1.0f, 1.0f } } };
+                    return true;
+                },
+                rng, tree, &in_h_rows);
+        t.assert_true("eval_q_fn failure returns false", !fail_step1);
+        t.assert_true("eval_q_fn failure clears state",
+                tree.nodes.empty() && tree.node_q.empty() && in_h_rows.empty() &&
+                tree.max_branches == 1 && tree.n_dft_steps == 0 && !tree.probabilistic);
+    }
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1975,6 +2229,8 @@ int main(int argc, char ** argv) {
     t.test("speculative_needs_prompt", test_speculative_needs_prompt);
     t.test("tree_commit_kv_compaction_flow", test_tree_commit_kv_compaction_flow);
     t.test("tier2_calibration_and_unbranched_commit", test_tier2_calibration_and_unbranched_commit);
+    t.test("speculative_tree_t22c", test_speculative_tree_t22c);
+    t.test("speculative_tree_probabilistic", test_speculative_tree_probabilistic);
 
     const int res = t.summary();
     llama_backend_free();

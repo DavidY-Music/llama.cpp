@@ -4,7 +4,10 @@
 
 #include "common.h"
 
+#include <cstdint>
+#include <random>
 #include <string>
+#include <utility>
 #include <vector>
 
 // common_sampler extends llama_sampler with additional functionality:
@@ -94,6 +97,33 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
 
 // assume idxs == [ 0, 1, 2, ..., draft.size() ]
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first = false);
+
+struct common_sampler_tree_verify_result {
+    std::vector<llama_token> accepted;           // accepted draft tokens + final bonus/residual token
+    std::vector<int32_t>     accepted_batch_idx; // corresponding idxs[] entry for each accepted token
+    int32_t                  win_verify_node = 0; // tree node index (0 = root) of last accepted draft node
+};
+
+// Pure SpecInfer without-replacement sibling verifier (exposed for direct Monte Carlo exactness testing).
+// Returns {chosen_token, matched_sibling_index_or_-1}.
+std::pair<llama_token, int32_t> common_sampler_verify_siblings_wor(
+        const std::vector<llama_token_data> & p_tgt,
+        const std::vector<llama_token_data> & q_init,
+        const std::vector<llama_token> & sib_toks,
+        std::mt19937 & rng,
+        llama_token fallback_tok);
+
+// Verify a probabilistic draft tree via sequential without-replacement SpecInfer residual sampling.
+// node_tok, node_parent, node_q, and idxs are parallel arrays of size n_nodes (node 0 = root).
+// Children under each parent are tested in ascending node index order (exact without-replacement draw order).
+common_sampler_tree_verify_result common_sampler_sample_and_accept_tree_rejection(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        const std::vector<int> & idxs,
+        const std::vector<llama_token> & node_tok,
+        const std::vector<int32_t> & node_parent,
+        const std::vector<std::vector<llama_token_data>> & node_q,
+        bool grammar_first = false);
 
 uint32_t common_sampler_get_seed(const struct common_sampler * gsmpl);
 

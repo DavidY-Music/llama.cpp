@@ -819,6 +819,82 @@ static float prob_of(const llama_token_data * data, size_t n, llama_token id) {
     return 0.0f;
 }
 
+static std::vector<std::pair<llama_token, float>> sort_token_probs(const llama_token_data * data, size_t n) {
+    std::vector<std::pair<llama_token, float>> out;
+    out.reserve(n);
+    for (size_t k = 0; k < n; ++k) {
+        out.emplace_back(data[k].id, data[k].p);
+    }
+    std::stable_sort(out.begin(), out.end(), [](const auto & a, const auto & b) {
+        return a.first < b.first;
+    });
+    return out;
+}
+
+static float prob_of_sorted(const std::vector<std::pair<llama_token, float>> & q_sorted, llama_token id) {
+    auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), id, [](const auto & a, llama_token tid) {
+        return a.first < tid;
+    });
+    return (it != q_sorted.end() && it->first == id) ? it->second : 0.0f;
+}
+
+static bool prepare_grammar_mask(
+        struct common_sampler * gsmpl,
+        const llama_token_data_array * cur_p,
+        bool grammar_first,
+        std::vector<llama_token_data> & cand,
+        float & p_norm) {
+    p_norm = 1.0f;
+    if (grammar_first || !grammar_should_apply(gsmpl)) {
+        return false;
+    }
+
+    cand.assign(cur_p->data, cur_p->data + cur_p->size);
+    llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
+    llama_sampler_apply(gsmpl->grmr, &arr);
+
+    // masking drops probability mass, so rescale what is left or the residual is over-weighted
+    float p_sum = 0.0f;
+    for (size_t k = 0; k < cur_p->size; ++k) {
+        if (cand[k].logit != -INFINITY) {
+            p_sum += cur_p->data[k].p;
+        }
+    }
+    if (p_sum > 0.0f) {
+        p_norm = 1.0f / p_sum;
+    }
+    return true;
+}
+
+static llama_token sample_vec(
+        const std::vector<llama_token_data> & vec,
+        std::mt19937 & rng,
+        llama_token fallback_tok) {
+    double total_p = 0.0;
+    llama_token last_pos = fallback_tok;
+    for (const auto & td : vec) {
+        if (td.p > 0.0f) {
+            total_p += (double) td.p;
+            last_pos = td.id;
+        }
+    }
+    if (total_p <= 0.0) {
+        return fallback_tok;
+    }
+
+    const double u = std::uniform_real_distribution<double>(0.0, 1.0)(rng) * total_p;
+    double c = 0.0;
+    for (const auto & td : vec) {
+        if (td.p > 0.0f) {
+            c += (double) td.p;
+            if (u < c) {
+                return td.id;
+            }
+        }
+    }
+    return last_pos;
+}
+
 // Accept a drafted token with probability min(1, p/q), else draw from norm(max(0, p - q)).
 // Preserves the target distribution exactly, and accepts more often than matching does when the
 // draft samples instead of taking its argmax.
@@ -844,30 +920,12 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
         const auto & q     = draft_q[i];
 
-        const bool masked = !grammar_first && grammar_should_apply(gsmpl);
-        if (masked) {
-            cand.assign(cur_p->data, cur_p->data + cur_p->size);
-            llama_token_data_array arr = { cand.data(), cand.size(), -1, false };
-            llama_sampler_apply(gsmpl->grmr, &arr);
-        }
+        float p_norm = 1.0f;
+        const bool masked = prepare_grammar_mask(gsmpl, cur_p, grammar_first, cand, p_norm);
 
         // a candidate the grammar rejects carries no probability, whatever the target thinks
-        auto p_raw = [&](size_t k) {
-            return masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p;
-        };
-
-        // masking drops probability mass, so rescale what is left or the residual is over-weighted
-        float p_sum = 0.0f;
-        if (masked) {
-            for (size_t k = 0; k < cur_p->size; ++k) {
-                p_sum += p_raw(k);
-            }
-        }
-
-        const float p_norm = masked && p_sum > 0.0f ? 1.0f/p_sum : 1.0f;
-
         auto p_of = [&](size_t k) {
-            return p_raw(k)*p_norm;
+            return (masked && cand[k].logit == -INFINITY ? 0.0f : cur_p->data[k].p) * p_norm;
         };
 
         // q_x is never 0 for a token the draft produced, but guard the divide
@@ -890,34 +948,17 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         // rejected: tokens outside q's support keep all of p
         residual.clear();
         float sum = 0.0f;
-        if (cur_p->size > 256 && q.size() > 16) {
-            std::vector<std::pair<llama_token, float>> q_sorted;
-            q_sorted.reserve(q.size());
-            for (const auto & td : q) {
-                q_sorted.emplace_back(td.id, td.p);
-            }
-            std::stable_sort(q_sorted.begin(), q_sorted.end(), [](const auto & a, const auto & b) {
-                return a.first < b.first;
-            });
-            for (size_t k = 0; k < cur_p->size; ++k) {
-                const llama_token tid = cur_p->data[k].id;
-                auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), tid, [](const auto & a, llama_token id) {
-                    return a.first < id;
-                });
-                const float q_p = (it != q_sorted.end() && it->first == tid) ? it->second : 0.0f;
-                const float r = p_of(k) - q_p;
-                if (r > 0.0f) {
-                    residual.push_back({ tid, 0.0f, r });
-                    sum += r;
-                }
-            }
-        } else {
-            for (size_t k = 0; k < cur_p->size; ++k) {
-                const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
-                if (r > 0.0f) {
-                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
-                    sum += r;
-                }
+        const bool use_binary = cur_p->size > 256 && q.size() > 16;
+        const auto q_sorted = use_binary ? sort_token_probs(q.data(), q.size())
+                                         : std::vector<std::pair<llama_token, float>>{};
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            const llama_token tid = cur_p->data[k].id;
+            const float q_p = use_binary ? prob_of_sorted(q_sorted, tid)
+                                         : prob_of(q.data(), q.size(), tid);
+            const float r = p_of(k) - q_p;
+            if (r > 0.0f) {
+                residual.push_back({ tid, 0.0f, r });
+                sum += r;
             }
         }
 
@@ -949,6 +990,180 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
     }
 
     return result;
+}
+
+std::pair<llama_token, int32_t> common_sampler_verify_siblings_wor(
+        const std::vector<llama_token_data> & p_tgt,
+        const std::vector<llama_token_data> & q_init,
+        const std::vector<llama_token> & sib_toks,
+        std::mt19937 & rng,
+        llama_token fallback_tok) {
+    if (p_tgt.empty()) {
+        return { fallback_tok, -1 };
+    }
+    if (sib_toks.empty()) {
+        return { sample_vec(p_tgt, rng, fallback_tok), -1 };
+    }
+
+    std::vector<llama_token_data> p_cur = p_tgt;
+    std::vector<llama_token_data> q_cur = q_init;
+    std::vector<llama_token_data> p_next;
+    std::uniform_real_distribution<double> uni(0.0, 1.0);
+
+    for (size_t j = 0; j < sib_toks.size(); ++j) {
+        const llama_token x = sib_toks[j];
+        const float px = prob_of(p_cur.data(), p_cur.size(), x);
+        const float qx = prob_of(q_cur.data(), q_cur.size(), x);
+
+        if (qx > 0.0f && (px >= qx || uni(rng) < (double) px / (double) qx)) {
+            return { x, (int32_t) j };
+        }
+
+        p_next.clear();
+        double psum = 0.0;
+        const bool use_binary = p_cur.size() > 256 && q_cur.size() > 16;
+        const auto q_sorted = use_binary ? sort_token_probs(q_cur.data(), q_cur.size())
+                                         : std::vector<std::pair<llama_token, float>>{};
+
+        for (size_t k = 0; k < p_cur.size(); ++k) {
+            const llama_token tid = p_cur[k].id;
+            const float q_p = use_binary ? prob_of_sorted(q_sorted, tid)
+                                         : prob_of(q_cur.data(), q_cur.size(), tid);
+            const float r = p_cur[k].p - q_p;
+            if (r > 0.0f) {
+                p_next.push_back({ tid, 0.0f, r });
+                psum += (double) r;
+            }
+        }
+
+        if (psum <= 1e-12) {
+            return { sample_vec(p_cur, rng, fallback_tok), -1 };
+        }
+
+        for (auto & td : p_next) {
+            td.p = (float) ((double) td.p / psum);
+        }
+        p_cur = std::move(p_next);
+
+        if (j + 1 < sib_toks.size()) {
+            q_cur.erase(
+                std::remove_if(q_cur.begin(), q_cur.end(), [x](const llama_token_data & td) {
+                    return td.id == x;
+                }),
+                q_cur.end());
+
+            double qsum = 0.0;
+            for (const auto & td : q_cur) {
+                if (td.p > 0.0f) {
+                    qsum += (double) td.p;
+                }
+            }
+            if (qsum <= 1e-12) {
+                return { sample_vec(p_cur, rng, fallback_tok), -1 };
+            }
+            for (auto & td : q_cur) {
+                td.p = td.p > 0.0f ? (float) ((double) td.p / qsum) : 0.0f;
+            }
+        }
+    }
+
+    return { sample_vec(p_cur, rng, fallback_tok), -1 };
+}
+
+common_sampler_tree_verify_result common_sampler_sample_and_accept_tree_rejection(
+        struct common_sampler * gsmpl,
+        struct llama_context * ctx,
+        const std::vector<int> & idxs,
+        const std::vector<llama_token> & node_tok,
+        const std::vector<int32_t> & node_parent,
+        const std::vector<std::vector<llama_token_data>> & node_q,
+        bool grammar_first) {
+    const size_t n_nodes = node_tok.size();
+    GGML_ASSERT(n_nodes > 1 && "tree must have root and at least one draft node");
+    GGML_ASSERT(idxs.size()        == n_nodes && "idxs.size() must match node_tok.size()");
+    GGML_ASSERT(node_parent.size() == n_nodes && "node_parent.size() must match node_tok.size()");
+    GGML_ASSERT(node_q.size()      == n_nodes && "node_q.size() must match node_tok.size()");
+
+    std::vector<std::vector<int32_t>> children(n_nodes);
+    for (size_t u = 1; u < n_nodes; ++u) {
+        const int32_t p = node_parent[u];
+        GGML_ASSERT(p >= 0 && (size_t) p < u && "node_parent must reference an earlier node");
+        children[p].push_back((int32_t) u);
+    }
+
+    const llama_model * model = llama_get_model(ctx);
+    const llama_vocab * vocab = model ? llama_model_get_vocab(model) : nullptr;
+
+    common_sampler_tree_verify_result res;
+    res.accepted.reserve(n_nodes);
+    res.accepted_batch_idx.reserve(n_nodes);
+
+    std::vector<llama_token_data> cand;
+    std::vector<llama_token_data> p_vec;
+    std::vector<llama_token> sib_toks;
+
+    int32_t cur = 0;
+    res.win_verify_node = 0;
+
+    while (true) {
+        const llama_token id_tgt = common_sampler_sample(gsmpl, ctx, idxs[cur], grammar_first);
+
+        if (children[cur].empty() || node_q[cur].empty()) {
+            common_sampler_accept(gsmpl, id_tgt, true);
+            res.accepted.push_back(id_tgt);
+            res.accepted_batch_idx.push_back(idxs[cur]);
+            break;
+        }
+
+        const auto * cur_p = common_sampler_get_candidates(gsmpl, true);
+
+        float p_norm = 1.0f;
+        const bool masked = prepare_grammar_mask(gsmpl, cur_p, grammar_first, cand, p_norm);
+
+        p_vec.clear();
+        double p_total = 0.0;
+        for (size_t k = 0; k < cur_p->size; ++k) {
+            if (masked && cand[k].logit == -INFINITY) {
+                continue;
+            }
+            const float pk = cur_p->data[k].p * p_norm;
+            if (pk > 0.0f) {
+                p_vec.push_back({ cur_p->data[k].id, cur_p->data[k].logit, pk });
+                p_total += (double) pk;
+            }
+        }
+        if (p_total > 0.0 && std::fabs(p_total - 1.0) > 1e-5) {
+            for (auto & td : p_vec) {
+                td.p = (float) ((double) td.p / p_total);
+            }
+        }
+
+        sib_toks.clear();
+        sib_toks.reserve(children[cur].size());
+        for (const int32_t c : children[cur]) {
+            sib_toks.push_back(node_tok[c]);
+        }
+
+        const auto [tok, match_j] = common_sampler_verify_siblings_wor(
+                p_vec, node_q[cur], sib_toks, gsmpl->rng, id_tgt);
+
+        common_sampler_accept(gsmpl, tok, true);
+        res.accepted.push_back(tok);
+        res.accepted_batch_idx.push_back(idxs[cur]);
+
+        if (match_j < 0) {
+            break;
+        }
+
+        cur = children[cur][match_j];
+        res.win_verify_node = cur;
+
+        if (vocab != nullptr && llama_vocab_is_eog(vocab, tok)) {
+            break;
+        }
+    }
+
+    return res;
 }
 
 std::vector<llama_token> common_sampler_sample_and_accept_n(struct common_sampler * gsmpl, struct llama_context * ctx, const llama_tokens & draft, bool grammar_first) {
