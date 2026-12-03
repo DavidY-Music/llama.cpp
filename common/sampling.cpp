@@ -1151,16 +1151,12 @@ common_sampler_tree_verify_result common_sampler_sample_and_accept_tree_rejectio
         res.accepted.push_back(tok);
         res.accepted_batch_idx.push_back(idxs[cur]);
 
-        if (match_j < 0) {
+        if (match_j < 0 || (vocab != nullptr && llama_vocab_is_eog(vocab, tok))) {
             break;
         }
 
         cur = children[cur][match_j];
         res.win_verify_node = cur;
-
-        if (vocab != nullptr && llama_vocab_is_eog(vocab, tok)) {
-            break;
-        }
     }
 
     return res;

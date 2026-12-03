@@ -570,6 +570,20 @@ static int test_tree_rejection_sampling(const common_params & base_params) {
                     label, res.win_verify_node, n_nodes);
             return false;
         }
+        size_t path_len = 0;
+        int32_t walk = res.win_verify_node;
+        while (walk >= 0) {
+            path_len++;
+            if (walk == 0) {
+                break;
+            }
+            walk = node_parent[(size_t) walk];
+        }
+        if (walk != 0 || path_len != res.accepted.size()) {
+            LOG_ERR("tree_rejection (%s): win path_len=%zu != accepted.size()=%zu (walk=%d)\n",
+                    label, path_len, res.accepted.size(), walk);
+            return false;
+        }
         return true;
     };
 
@@ -714,7 +728,93 @@ static int test_tree_rejection_sampling(const common_params & base_params) {
         }
     }
 
-    LOG("tree_rejection: all 5 model-backed tree verification scenarios passed\n");
+    llama_token tok_eog = LLAMA_TOKEN_NULL;
+    for (int t = 0; t < n_vocab; ++t) {
+        if (llama_vocab_is_eog(vocab, t)) {
+            tok_eog = t;
+            break;
+        }
+    }
+    if (tok_eog == LLAMA_TOKEN_NULL) {
+        LOG_ERR("tree_rejection: failed to find EOG token in vocab\n");
+        return 1;
+    }
+
+    // 6. Drafted EOG child accepted at root (win_verify_node must stay at 0)
+    {
+        const std::vector<llama_token> node_tok_eog = { tok_root, tok_eog, tok_c1, tok_c2, tok_c0_next };
+        std::vector<llama_logit_bias> bias;
+        bias.reserve(n_vocab);
+        for (int t = 0; t < n_vocab; ++t) {
+            if (t != tok_eog) {
+                bias.push_back({ t, -INFINITY });
+            }
+        }
+        common_sampler_ptr smpl = make_tree_sampler(model_tgt, 47, bias);
+        if (!smpl) {
+            LOG_ERR("tree_rejection (eog_at_root): failed to init sampler\n");
+            return 1;
+        }
+
+        std::vector<std::vector<llama_token_data>> node_q(n_nodes);
+        node_q[0] = { { tok_eog, 0.0f, 1.0f } };
+
+        const auto res = common_sampler_sample_and_accept_tree_rejection(
+                smpl.get(), ctx_tgt, idxs, node_tok_eog, node_parent, node_q, false);
+
+        if (!check_common("eog_at_root", res) ||
+                res.win_verify_node != 0 ||
+                res.accepted != std::vector<llama_token>{ tok_eog } ||
+                res.accepted_batch_idx != std::vector<int32_t>{ 0 }) {
+            LOG_ERR("tree_rejection (eog_at_root): unexpected result (win=%d size=%zu)\n",
+                    res.win_verify_node, res.accepted.size());
+            return 1;
+        }
+    }
+
+    // 7. Drafted EOG child accepted at depth 1 (0 -> 1 -> EOG child 4, win_verify_node must stay at 1)
+    {
+        const std::vector<llama_token> node_tok_eog_d1 = { tok_root, tok_c0, tok_c1, tok_c2, tok_eog };
+        std::vector<llama_logit_bias> bias;
+        bias.reserve(n_vocab);
+        for (int t = 0; t < n_vocab; ++t) {
+            if (t != tok_c0 && t != tok_eog) {
+                bias.push_back({ t, -INFINITY });
+            }
+        }
+        common_sampler_ptr smpl = make_tree_sampler(model_tgt, 48, bias);
+        if (!smpl) {
+            LOG_ERR("tree_rejection (eog_at_depth1): failed to init sampler\n");
+            return 1;
+        }
+
+        const std::vector<llama_token_data> dist0_eog = extract_probs_at(smpl.get(), ctx_tgt, 0);
+        const std::vector<llama_token_data> dist1_eog = extract_probs_at(smpl.get(), ctx_tgt, 1);
+        const float p0 = prob_of_vec(dist0_eog, tok_c0);
+        const float p1 = prob_of_vec(dist1_eog, tok_eog);
+        if (p0 <= 0.0f || p1 <= 0.0f) {
+            LOG_ERR("tree_rejection (eog_at_depth1): non-positive probs (p0=%f p1=%f)\n", p0, p1);
+            return 1;
+        }
+
+        std::vector<std::vector<llama_token_data>> node_q(n_nodes);
+        node_q[0] = { { tok_c0, 0.0f, 0.5f * p0 }, { tok_fill, 0.0f, 1.0f - 0.5f * p0 } };
+        node_q[1] = { { tok_eog, 0.0f, 0.5f * p1 }, { tok_fill, 0.0f, 1.0f - 0.5f * p1 } };
+
+        const auto res = common_sampler_sample_and_accept_tree_rejection(
+                smpl.get(), ctx_tgt, idxs, node_tok_eog_d1, node_parent, node_q, false);
+
+        if (!check_common("eog_at_depth1", res) ||
+                res.win_verify_node != 1 ||
+                res.accepted != std::vector<llama_token>{ tok_c0, tok_eog } ||
+                res.accepted_batch_idx != std::vector<int32_t>{ 0, 1 }) {
+            LOG_ERR("tree_rejection (eog_at_depth1): unexpected result (win=%d size=%zu)\n",
+                    res.win_verify_node, res.accepted.size());
+            return 1;
+        }
+    }
+
+    LOG("tree_rejection: all 7 model-backed tree verification scenarios passed\n");
     return 0;
 }
 
