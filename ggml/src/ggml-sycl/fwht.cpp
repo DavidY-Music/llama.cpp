@@ -46,24 +46,21 @@ static constexpr float H20[20][20] = {
 #undef P
 #undef N
 
+static inline sycl::nd_range<2> fwht_nd_range(const int64_t n_rows) {
+    constexpr int rows_per_block = 4;
+    const int64_t num_blocks     = (n_rows + rows_per_block - 1) / rows_per_block;
+
+    // dim 1 is the fastest-varying, so a sub-group is exactly one row's WARP_SIZE lanes.
+    const sycl::range<2> global(num_blocks * rows_per_block, WARP_SIZE);
+    const sycl::range<2> local(rows_per_block, WARP_SIZE);
+    return sycl::nd_range<2>(global, local);
+}
+
 template <int N, typename T>
-static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, const int64_t n_rows,
-                        const float scale, const sycl::nd_item<2> & item) {
-    const sycl::sub_group sg = item.get_sub_group();
-
-    const int64_t r = item.get_global_id(0);
-    if (r >= n_rows) {
-        return;
-    }
-
-    src += r * N;
-    dst += r * N;
-
+__dpct_inline__ static void fwht_load_and_transform(const T * src, float (&reg)[N / WARP_SIZE], const float scale,
+                                                    const sycl::sub_group & sg, const int lane) {
     constexpr int el_w = N / WARP_SIZE;
     static_assert(el_w >= 1 && N % WARP_SIZE == 0, "row must be a whole number of sub-group widths");
-
-    float     reg[el_w];
-    const int lane = sg.get_local_linear_id();
 
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
@@ -100,6 +97,28 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
             }
         }
     }
+}
+
+template <int N, typename T>
+static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, const int64_t n_rows,
+                        const float scale, const sycl::nd_item<2> & item) {
+    const sycl::sub_group sg = item.get_sub_group();
+
+    const int64_t r = item.get_global_id(0);
+    if (r >= n_rows) {
+        return;
+    }
+
+    src += r * N;
+    dst += r * N;
+
+    constexpr int el_w = N / WARP_SIZE;
+    static_assert(el_w >= 1 && N % WARP_SIZE == 0, "row must be a whole number of sub-group widths");
+
+    float     reg[el_w];
+    const int lane = sg.get_local_linear_id();
+
+    fwht_load_and_transform<N, T>(src, reg, scale, sg, lane);
 
 #pragma unroll
     for (int i = 0; i < el_w; ++i) {
@@ -110,17 +129,129 @@ static void fwht_kernel(const T * __restrict__ src, float * __restrict__ dst, co
 template <int N, typename T>
 static void launch_fwht(const T * src, float * dst, const int64_t n_rows, const float scale,
                         dpct::queue_ptr stream) {
-    constexpr int rows_per_block = 4;
-
-    const int64_t num_blocks = (n_rows + rows_per_block - 1) / rows_per_block;
-
-    // dim 1 is the fastest-varying, so a sub-group is exactly one row's WARP_SIZE lanes.
-    const sycl::range<2> global(num_blocks * rows_per_block, WARP_SIZE);
-    const sycl::range<2> local(rows_per_block, WARP_SIZE);
-
-    stream->parallel_for(sycl::nd_range<2>(global, local),
+    stream->parallel_for(fwht_nd_range(n_rows),
                          [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                              fwht_kernel<N, T>(src, dst, n_rows, scale, item);
+                         });
+}
+
+template <int N>
+static void fwht_kernel_q8_1(const float * src, float * dst, void * q8_1_dst, const int64_t n_rows,
+                             const int64_t ncols, const int64_t kx_padded, const float scale,
+                             const sycl::nd_item<2> & item) {
+    static_assert(N == 64 && WARP_SIZE == 16, "fwht_kernel_q8_1 requires N == 64 and WARP_SIZE == 16");
+    static_assert(QK8_1 == 32, "fwht_kernel_q8_1 requires QK8_1 == 32");
+    static_assert(sizeof(block_q8_1) == 36, "unexpected block_q8_1 size");
+    static_assert(sizeof(sycl::half2) == 4, "unexpected sycl::half2 size");
+
+    const sycl::sub_group sg = item.get_sub_group();
+
+    const int64_t r = item.get_global_id(0);
+    if (r >= n_rows) {
+        return;
+    }
+
+    src += r * N;
+    dst += r * N;
+
+    constexpr int el_w = N / WARP_SIZE;
+    float         reg[el_w];
+    const int     lane = sg.get_local_linear_id();
+
+    fwht_load_and_transform<N, float>(src, reg, scale, sg, lane);
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        dst[i * WARP_SIZE + lane] = reg[i];
+    }
+
+    const int64_t n_blk64_per_row = ncols / N;
+    const int64_t tok_row         = r / n_blk64_per_row;
+    const int64_t blk64           = r % n_blk64_per_row;
+    const size_t  row_q_stride    = (size_t) (kx_padded / QK8_1) * sizeof(block_q8_1);
+    char *        q_row           = static_cast<char *>(q8_1_dst) + (size_t) tok_row * row_q_stride;
+
+#pragma unroll
+    for (int b = 0; b < 2; ++b) {
+        const size_t col = (size_t) blk64 * 2 + (size_t) b;
+        const float  v0  = reg[2 * b];
+        const float  v1  = reg[2 * b + 1];
+
+        const float sum  = sycl::reduce_over_group(sg, v0 + v1, sycl::plus<float>());
+        float       amax = sycl::fmax(0.0f, sycl::fabs(v0));
+        amax             = sycl::fmax(amax, sycl::fabs(v1));
+        amax             = sycl::reduce_over_group(sg, amax, sycl::maximum<float>());
+
+        const float d_div = (amax == 0.0f) ? 1.0f : (amax / 127.0f);
+        const float d_out = (amax == 0.0f) ? 0.0f : d_div;
+
+        // reg[2*b] holds element lane and reg[2*b+1] holds element 16+lane of block col
+        int8_t * qp   = reinterpret_cast<int8_t *>(q_row + QK8_1 * col);
+        qp[lane]      = static_cast<int8_t>(sycl::round(v0 / d_div));
+        qp[lane + 16] = static_cast<int8_t>(sycl::round(v1 / d_div));
+
+        if (lane == 0) {
+            *reinterpret_cast<sycl::half2 *>(q_row + (size_t) ncols + col * sizeof(sycl::half2)) =
+                sycl::half2(sycl::half(d_out), sycl::half(sum));
+        }
+    }
+}
+
+template <int N>
+static void launch_fwht_q8_1(const float * src, float * dst, void * q8_1_dst, const int64_t n_rows,
+                             const int64_t ncols, const int64_t kx_padded, const float scale,
+                             dpct::queue_ptr stream) {
+    stream->parallel_for(fwht_nd_range(n_rows),
+                         [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             fwht_kernel_q8_1<N>(src, dst, q8_1_dst, n_rows, ncols, kx_padded, scale, item);
+                         });
+}
+
+template <int N, bool WRITE_F32>
+static void fwht_kernel_f16(const float * src, float * dst, sycl::half * dst_f16, const int64_t n_rows,
+                            const float scale, const sycl::nd_item<2> & item) {
+    static_assert(N == 64, "fwht_kernel_f16 requires N == 64");
+
+    const sycl::sub_group sg = item.get_sub_group();
+
+    const int64_t r = item.get_global_id(0);
+    if (r >= n_rows) {
+        return;
+    }
+
+    src += r * N;
+    if constexpr (WRITE_F32) {
+        dst += r * N;
+    }
+    dst_f16 += r * N;
+
+    constexpr int el_w = N / WARP_SIZE;
+    static_assert(el_w >= 1 && N % WARP_SIZE == 0, "row must be a whole number of sub-group widths");
+
+    float     reg[el_w];
+    const int lane = sg.get_local_linear_id();
+
+    fwht_load_and_transform<N, float>(src, reg, scale, sg, lane);
+
+    if constexpr (WRITE_F32) {
+#pragma unroll
+        for (int i = 0; i < el_w; ++i) {
+            dst[i * WARP_SIZE + lane] = reg[i];
+        }
+    }
+
+#pragma unroll
+    for (int i = 0; i < el_w; ++i) {
+        dst_f16[i * WARP_SIZE + lane] = sycl::half(reg[i]);
+    }
+}
+
+template <int N, bool WRITE_F32>
+static void launch_fwht_f16(const float * src, float * dst, sycl::half * dst_f16, const int64_t n_rows,
+                            const float scale, dpct::queue_ptr stream) {
+    stream->parallel_for(fwht_nd_range(n_rows),
+                         [=](sycl::nd_item<2> item) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                             fwht_kernel_f16<N, WRITE_F32>(src, dst, dst_f16, n_rows, scale, item);
                          });
 }
 
@@ -413,4 +544,98 @@ bool ggml_sycl_op_fwht(ggml_backend_sycl_context & ctx, const ggml_tensor * src,
         default:
             return false;
     }
+}
+
+static bool fwht_valid_f32_n64(const ggml_tensor * src, const ggml_tensor * dst) {
+    return src != nullptr && dst != nullptr &&
+           src->type == GGML_TYPE_F32 && dst->type == GGML_TYPE_F32 &&
+           src->ne[0] == 64 && ggml_are_same_shape(src, dst) &&
+           ggml_is_contiguous(src) && ggml_is_contiguous(dst);
+}
+
+template <int WarpSize = WARP_SIZE>
+static bool ggml_sycl_op_fwht_q8_1_impl(ggml_backend_sycl_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
+                                        void * q8_1_dst, int64_t ncols, int64_t kx_padded) {
+    if constexpr (WarpSize != 16) {
+        return false;
+    } else {
+        if (!fwht_valid_f32_n64(src, dst) || q8_1_dst == nullptr) {
+            return false;
+        }
+        if (ncols < 64 || (ncols % 64) != 0) {
+            return false;
+        }
+        if (kx_padded < ncols || (kx_padded % QK8_1) != 0) {
+            return false;
+        }
+        const int64_t nelems = ggml_nelements(src);
+        if (nelems < 0 || (nelems % ncols) != 0) {
+            return false;
+        }
+        if ((reinterpret_cast<uintptr_t>(q8_1_dst) % 16) != 0) {
+            return false;
+        }
+        if (nelems == 0) {
+            return true;
+        }
+        if (src->data == nullptr || dst->data == nullptr) {
+            return false;
+        }
+
+        SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+        dpct::queue_ptr stream = ctx.stream();
+        if (!stream->get_device().has(sycl::aspect::fp16)) {
+            return false;
+        }
+
+        const int64_t rows  = ggml_nrows(src);
+        const float   scale = 1.0f / std::sqrt(64.0f);
+        launch_fwht_q8_1<64>(static_cast<const float *>(src->data), static_cast<float *>(dst->data), q8_1_dst, rows,
+                             ncols, kx_padded, scale, stream);
+        return true;
+    }
+}
+
+bool ggml_sycl_op_fwht_q8_1(ggml_backend_sycl_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
+                            void * q8_1_dst, int64_t ncols, int64_t kx_padded) {
+    return ggml_sycl_op_fwht_q8_1_impl(ctx, src, dst, q8_1_dst, ncols, kx_padded);
+}
+
+bool ggml_sycl_op_fwht_f16(ggml_backend_sycl_context & ctx, const ggml_tensor * src, ggml_tensor * dst,
+                           sycl::half * dst_f16, bool write_f32) {
+    if (!fwht_valid_f32_n64(src, dst) || dst_f16 == nullptr) {
+        return false;
+    }
+    const int64_t rows = ggml_nrows(src);
+    if (rows < 0) {
+        return false;
+    }
+    if (rows == 0) {
+        return true;
+    }
+    if (src->data == nullptr || (write_f32 && dst->data == nullptr)) {
+        return false;
+    }
+    if (!write_f32 &&
+        ggml_backend_sycl_context::ranges_overlap(src->data, ggml_nbytes(src), dst_f16,
+                                                  (size_t) ggml_nelements(dst) * sizeof(sycl::half))) {
+        return false;
+    }
+
+    SYCL_CHECK(ggml_sycl_set_device(ctx.device));
+    dpct::queue_ptr stream = ctx.stream();
+    if (!stream->get_device().has(sycl::aspect::fp16)) {
+        return false;
+    }
+
+    const float   scale = 1.0f / std::sqrt(64.0f);
+    const float * src_d = static_cast<const float *>(src->data);
+    float *       dst_d = write_f32 ? static_cast<float *>(dst->data) : nullptr;
+
+    if (write_f32) {
+        launch_fwht_f16<64, true>(src_d, dst_d, dst_f16, rows, scale, stream);
+    } else {
+        launch_fwht_f16<64, false>(src_d, dst_d, dst_f16, rows, scale, stream);
+    }
+    return true;
 }

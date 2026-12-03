@@ -44,6 +44,15 @@ bool ggml_sycl_op_add_rms_norm_fused(ggml_backend_sycl_context & ctx,
                                      ggml_tensor *               rms,
                                      ggml_tensor *               mul);
 
+bool ggml_sycl_op_rms_norm_add_rms_norm_fused(
+    ggml_backend_sycl_context & ctx,
+    ggml_tensor * rms1,
+    ggml_tensor * mul1,
+    ggml_tensor * add,
+    ggml_tensor * scale_mul,
+    ggml_tensor * rms2,
+    ggml_tensor * mul2);
+
 void ggml_sycl_op_rms_norm_back(ggml_backend_sycl_context& ctx, ggml_tensor* dst);
 
 void ggml_sycl_op_group_norm(ggml_backend_sycl_context& ctx, ggml_tensor* dst);

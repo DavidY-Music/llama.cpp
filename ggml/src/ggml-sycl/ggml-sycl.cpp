@@ -5667,56 +5667,56 @@ static bool ggml_sycl_mul_mat_glu_dmmv_esimd(ggml_backend_sycl_context & ctx, gg
 #endif
 
 #if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
-static bool can_glu_write_f16_inplace(const ggml_backend_sycl_context & ctx,
-                                      const ggml_cgraph *               cgraph,
-                                      int                               glu_idx,
-                                      const ggml_tensor *               glu) {
-    if (cgraph == nullptr || glu == nullptr || glu->data == nullptr ||
-        glu->type != GGML_TYPE_F32 || !ggml_is_contiguous(glu) ||
-        (glu->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
-        glu->ne[2] != 1 || glu->ne[3] != 1) {
+static bool can_tensor_write_f16_inplace(const ggml_backend_sycl_context & ctx,
+                                          const ggml_cgraph *               cgraph,
+                                          int                               tensor_idx,
+                                          const ggml_tensor *               tensor) {
+    if (cgraph == nullptr || tensor == nullptr || tensor->data == nullptr ||
+        tensor->type != GGML_TYPE_F32 || !ggml_is_contiguous(tensor) ||
+        (tensor->flags & GGML_TENSOR_FLAG_OUTPUT) != 0 ||
+        tensor->ne[2] != 1 || tensor->ne[3] != 1) {
         return false;
     }
 
-    const size_t glu_bytes = ggml_nbytes(glu);
-    const size_t glu_elems = (size_t) ggml_nelements(glu);
-    if (glu_elems == 0 || glu_bytes < glu_elems * sizeof(sycl::half)) {
+    const size_t tensor_bytes = ggml_nbytes(tensor);
+    const size_t tensor_elems = (size_t) ggml_nelements(tensor);
+    if (tensor_elems == 0 || tensor_bytes < tensor_elems * sizeof(sycl::half)) {
         return false;
     }
 
     const ggml_backend_buffer_type_t dev_buft = ggml_backend_sycl_buffer_type(ctx.device);
     int found_consumers = 0;
 
-    for (int j = glu_idx + 1; j < cgraph->n_nodes; ++j) {
+    for (int j = tensor_idx + 1; j < cgraph->n_nodes; ++j) {
         ggml_tensor * nj = cgraph->nodes[j];
         if (nj == nullptr || ggml_sycl_is_view_or_noop(nj) ||
             (nj->flags & GGML_TENSOR_FLAG_COMPUTE) == 0) {
             continue;
         }
 
-        const bool writes_glu = node_writes_range(nj, glu->data, glu_bytes);
+        const bool writes_tensor = node_writes_range(nj, tensor->data, tensor_bytes);
         bool any_src_overlaps = false;
         int  overlap_src_mask = 0;
         for (int k = 0; k < GGML_MAX_SRC; ++k) {
             const ggml_tensor * s = nj->src[k];
             if (s != nullptr && s->data != nullptr &&
                 ggml_backend_sycl_context::ranges_overlap(
-                    s->data, ggml_backend_sycl_context::tensor_span_bytes(s), glu->data, glu_bytes)) {
+                    s->data, ggml_backend_sycl_context::tensor_span_bytes(s), tensor->data, tensor_bytes)) {
                 any_src_overlaps = true;
                 overlap_src_mask |= (1 << k);
             }
         }
 
         if (any_src_overlaps) {
-            if (writes_glu || nj->op != GGML_OP_MUL_MAT || overlap_src_mask != (1 << 1)) {
+            if (writes_tensor || nj->op != GGML_OP_MUL_MAT || overlap_src_mask != (1 << 1)) {
                 return false;
             }
             const ggml_tensor * w  = nj->src[0];
             const ggml_tensor * s1 = nj->src[1];
             if (w == nullptr || w->data == nullptr || s1 == nullptr ||
-                s1->data != glu->data || s1->type != GGML_TYPE_F32 ||
-                !ggml_is_contiguous(s1) || ggml_nbytes(s1) != glu_bytes ||
-                (size_t) ggml_nelements(s1) != glu_elems ||
+                s1->data != tensor->data || s1->type != GGML_TYPE_F32 ||
+                !ggml_is_contiguous(s1) || ggml_nbytes(s1) != tensor_bytes ||
+                (size_t) ggml_nelements(s1) != tensor_elems ||
                 s1->ne[1] <= GGML_SYCL_FG_MAX_N || s1->ne[2] != 1 || s1->ne[3] != 1 ||
                 nj->ne[2] != 1 || nj->ne[3] != 1 || w->ne[2] != 1 || w->ne[3] != 1 ||
                 w->ne[0] != s1->ne[0] || !ggml_is_contiguous(w) ||
@@ -5741,7 +5741,7 @@ static bool can_glu_write_f16_inplace(const ggml_backend_sycl_context & ctx,
                 return false;
             }
             found_consumers++;
-        } else if (writes_glu) {
+        } else if (writes_tensor) {
             break;
         }
     }
@@ -5923,7 +5923,7 @@ static bool ggml_sycl_mul_mat_glu_dnnl(ggml_backend_sycl_context & ctx,
         wu_ptr = wei_f16.get();
     }
 
-    const bool write_f16_inplace = can_glu_write_f16_inplace(ctx, cgraph, node_idx + 2, glu);
+    const bool write_f16_inplace = can_tensor_write_f16_inplace(ctx, cgraph, node_idx + 2, glu);
     const auto glu_dt = write_f16_inplace ? DnnlGemmWrapper::to_dt<sycl::half>() : DnnlGemmWrapper::to_dt<float>();
 
     DnnlGemmWrapper::row_gemm_binary_mul(ctx, (int) OC, (int) MB, (int) K,
@@ -7434,11 +7434,12 @@ static bool try_arm_src1_f16_cache(
 }
 
 static bool try_arm_src1_q8_1_cache(
-    ggml_backend_sycl_context * ctx, const ggml_cgraph * cgraph, int start_idx, const ggml_tensor * out) {
+    ggml_backend_sycl_context * ctx, const ggml_cgraph * cgraph, int start_idx, const ggml_tensor * out,
+    int64_t max_ne00 = 8192) {
     if (ctx == nullptr || cgraph == nullptr || out == nullptr || out->data == nullptr ||
         out->type != GGML_TYPE_F32 || !ggml_is_contiguous(out) ||
         out->ne[2] != 1 || out->ne[3] != 1 ||
-        out->ne[0] < 1024 || out->ne[0] > 8192 || (out->ne[0] % QK8_1) != 0 ||
+        out->ne[0] < 1024 || out->ne[0] > max_ne00 || (out->ne[0] % QK8_1) != 0 ||
         (uintptr_t) out->data % 16 != 0 ||
         WARP_SIZE != 16 || ggml_sycl_info().max_work_group_sizes[ctx->device] < 512) {
         return false;
@@ -7610,6 +7611,42 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             if (ggml_sycl_op_add_rms_norm_fused(*sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2])) {
                 finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i + 2);
                 i += 2;
+                continue;
+            }
+            clear_pending_src1_caches(sycl_ctx);
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_MUL, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            for (int k = i + 1; k <= i + 5; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * out_node = cgraph->nodes[i + 5];
+            if (!try_arm_src1_q8_1_cache(sycl_ctx, cgraph, i + 6, out_node)) {
+                try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 6, out_node);
+            }
+            if (ggml_sycl_op_rms_norm_add_rms_norm_fused(
+                    *sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                    cgraph->nodes[i + 3], cgraph->nodes[i + 4], out_node)) {
+                finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i + 5);
+                i += 5;
+                continue;
+            }
+            clear_pending_src1_caches(sycl_ctx);
+        }
+        if (node->op == GGML_OP_RMS_NORM &&
+            ggml_sycl_can_fuse(cgraph, i, { GGML_OP_RMS_NORM, GGML_OP_MUL, GGML_OP_ADD, GGML_OP_RMS_NORM, GGML_OP_MUL }, {})) {
+            for (int k = i + 1; k <= i + 4; ++k) {
+                ensure_node_inputs_materialized(sycl_ctx, cgraph->nodes[k]);
+            }
+            ggml_tensor * out_node = cgraph->nodes[i + 4];
+            if (!try_arm_src1_q8_1_cache(sycl_ctx, cgraph, i + 5, out_node)) {
+                try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 5, out_node);
+            }
+            if (ggml_sycl_op_rms_norm_add_rms_norm_fused(
+                    *sycl_ctx, node, cgraph->nodes[i + 1], cgraph->nodes[i + 2],
+                    nullptr, cgraph->nodes[i + 3], out_node)) {
+                finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i + 4);
+                i += 4;
                 continue;
             }
             clear_pending_src1_caches(sycl_ctx);
@@ -7841,6 +7878,79 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             continue;
         }
 
+        if (g_ggml_sycl_enable_fusion && node->op == GGML_OP_MUL_MAT &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+            node->type == GGML_TYPE_F32 && node->ne[0] == 64 &&
+            node->src[1] != nullptr && node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node) && ggml_is_contiguous(node->src[1]) &&
+            i + 1 < cgraph->n_nodes) {
+            const ggml_tensor * reshape_out = cgraph->nodes[i + 1];
+            if (reshape_out != nullptr && reshape_out->op == GGML_OP_RESHAPE &&
+                reshape_out->view_src == node && reshape_out->view_offs == 0 &&
+                reshape_out->type == GGML_TYPE_F32 && reshape_out->data == node->data &&
+                ggml_is_contiguous(reshape_out) &&
+                ggml_nelements(reshape_out) == ggml_nelements(node) &&
+                reshape_out->ne[2] == 1 && reshape_out->ne[3] == 1 &&
+                (reshape_out->ne[0] % 64) == 0) {
+                bool fwht_handled = false;
+                if (try_arm_src1_q8_1_cache(sycl_ctx, cgraph, i + 2, reshape_out, /*max_ne00=*/16384)) {
+                    int64_t kx_padded = 0;
+                    void * q8_1_ptr = sycl_ctx->try_claim_pending_src1_q8_1(
+                        reshape_out, reshape_out->ne[0], reshape_out->ne[1], &kx_padded);
+                    if (q8_1_ptr != nullptr &&
+                        ggml_sycl_op_fwht_q8_1(*sycl_ctx, node->src[1], node, q8_1_ptr, reshape_out->ne[0], kx_padded)) {
+                        sycl_ctx->mark_pending_src1_q8_1_populated(
+                            reshape_out, reshape_out->ne[0], reshape_out->ne[1], kx_padded);
+                        finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i);
+                        fwht_handled = true;
+                    } else {
+                        clear_pending_src1_caches(sycl_ctx);
+                    }
+                }
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+                if (!fwht_handled && g_ggml_sycl_enable_dnn &&
+                    ggml_sycl_dnnl_has_optimized_gemm(sycl_ctx->device) &&
+                    !sycl_ctx->use_sycl_graph &&
+                    (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    (reshape_out->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    node->src[1]->data != nullptr && node->data != nullptr &&
+                    !ggml_backend_sycl_context::ranges_overlap(
+                        node->src[1]->data, ggml_nbytes(node->src[1]), node->data, ggml_nbytes(node))) {
+                    bool queue_executing = true;
+#ifdef GGML_SYCL_GRAPH
+                    queue_executing = sycl_ctx->stream()->ext_oneapi_get_state() == sycl_ex::queue_state::executing;
+#endif
+                    if (queue_executing && can_tensor_write_f16_inplace(*sycl_ctx, cgraph, i + 1, reshape_out) &&
+                        ggml_sycl_op_fwht_f16(
+                            *sycl_ctx, node->src[1], node, static_cast<sycl::half *>(node->data), /*write_f32=*/false)) {
+                        sycl_ctx->invalidate_src1_f16_cache_if_overlaps(node);
+                        sycl_ctx->invalidate_src1_q8_1_cache_if_overlaps(node);
+                        sycl_ctx->src1_f16_cache.inplace_f16_src_ptr = reshape_out->data;
+                        sycl_ctx->src1_f16_cache.inplace_f16_n_elems = (size_t) ggml_nelements(reshape_out);
+                        sycl_ctx->src1_f16_cache.inplace_f16_bytes   = ggml_nbytes(reshape_out);
+                        sycl_ctx->src1_f16_cache.inplace_f16_valid   = true;
+                        fwht_handled = true;
+                    }
+                }
+#endif
+                if (!fwht_handled && try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 2, reshape_out)) {
+                    const size_t n_elems = (size_t) ggml_nelements(reshape_out);
+                    sycl::half * dst_f16 = sycl_ctx->try_claim_pending_src1_f16(reshape_out, n_elems);
+                    if (dst_f16 != nullptr &&
+                        ggml_sycl_op_fwht_f16(*sycl_ctx, node->src[1], node, dst_f16, /*write_f32=*/true)) {
+                        sycl_ctx->mark_pending_src1_f16_populated(reshape_out, n_elems);
+                        finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i);
+                        fwht_handled = true;
+                    } else {
+                        clear_pending_src1_caches(sycl_ctx);
+                    }
+                }
+                if (fwht_handled) {
+                    continue;
+                }
+            }
+        }
+
         if (node->op == GGML_OP_FLASH_ATTN_EXT) {
             try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 1, node);
         }
@@ -7850,6 +7960,79 @@ static void ggml_backend_sycl_graph_compute_impl(ggml_backend_sycl_context * syc
             GGML_LOG_ERROR("%s: error: op not supported %s (%s)\n", __func__, node->name, ggml_op_name(node->op));
         }
         GGML_ASSERT(ok);
+        if (g_ggml_sycl_enable_fusion && node->op == GGML_OP_MUL_MAT &&
+            ggml_get_op_params_i32(node, 1) == GGML_HINT_SRC0_IS_HADAMARD &&
+            node->type == GGML_TYPE_F32 && node->ne[0] == 64 &&
+            node->src[1] != nullptr && node->src[1]->type == GGML_TYPE_F32 &&
+            ggml_is_contiguous(node) && ggml_is_contiguous(node->src[1]) &&
+            i + 1 < cgraph->n_nodes) {
+            const ggml_tensor * reshape_out = cgraph->nodes[i + 1];
+            if (reshape_out != nullptr && reshape_out->op == GGML_OP_RESHAPE &&
+                reshape_out->view_src == node && reshape_out->view_offs == 0 &&
+                reshape_out->type == GGML_TYPE_F32 && reshape_out->data == node->data &&
+                ggml_is_contiguous(reshape_out) &&
+                ggml_nelements(reshape_out) == ggml_nelements(node) &&
+                reshape_out->ne[2] == 1 && reshape_out->ne[3] == 1 &&
+                (reshape_out->ne[0] % 64) == 0) {
+                bool fwht_handled = false;
+                if (try_arm_src1_q8_1_cache(sycl_ctx, cgraph, i + 2, reshape_out, /*max_ne00=*/16384)) {
+                    int64_t kx_padded = 0;
+                    void * q8_1_ptr = sycl_ctx->try_claim_pending_src1_q8_1(
+                        reshape_out, reshape_out->ne[0], reshape_out->ne[1], &kx_padded);
+                    if (q8_1_ptr != nullptr &&
+                        ggml_sycl_op_fwht_q8_1(*sycl_ctx, node->src[1], node, q8_1_ptr, reshape_out->ne[0], kx_padded)) {
+                        sycl_ctx->mark_pending_src1_q8_1_populated(
+                            reshape_out, reshape_out->ne[0], reshape_out->ne[1], kx_padded);
+                        finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i);
+                        fwht_handled = true;
+                    } else {
+                        clear_pending_src1_caches(sycl_ctx);
+                    }
+                }
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+                if (!fwht_handled && g_ggml_sycl_enable_dnn &&
+                    ggml_sycl_dnnl_has_optimized_gemm(sycl_ctx->device) &&
+                    !sycl_ctx->use_sycl_graph &&
+                    (node->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    (reshape_out->flags & GGML_TENSOR_FLAG_OUTPUT) == 0 &&
+                    node->src[1]->data != nullptr && node->data != nullptr &&
+                    !ggml_backend_sycl_context::ranges_overlap(
+                        node->src[1]->data, ggml_nbytes(node->src[1]), node->data, ggml_nbytes(node))) {
+                    bool queue_executing = true;
+#ifdef GGML_SYCL_GRAPH
+                    queue_executing = sycl_ctx->stream()->ext_oneapi_get_state() == sycl_ex::queue_state::executing;
+#endif
+                    if (queue_executing && can_tensor_write_f16_inplace(*sycl_ctx, cgraph, i + 1, reshape_out) &&
+                        ggml_sycl_op_fwht_f16(
+                            *sycl_ctx, node->src[1], node, static_cast<sycl::half *>(node->data), /*write_f32=*/false)) {
+                        sycl_ctx->invalidate_src1_f16_cache_if_overlaps(node);
+                        sycl_ctx->invalidate_src1_q8_1_cache_if_overlaps(node);
+                        sycl_ctx->src1_f16_cache.inplace_f16_src_ptr = reshape_out->data;
+                        sycl_ctx->src1_f16_cache.inplace_f16_n_elems = (size_t) ggml_nelements(reshape_out);
+                        sycl_ctx->src1_f16_cache.inplace_f16_bytes   = ggml_nbytes(reshape_out);
+                        sycl_ctx->src1_f16_cache.inplace_f16_valid   = true;
+                        fwht_handled = true;
+                    }
+                }
+#endif
+                if (!fwht_handled && try_arm_src1_f16_cache(sycl_ctx, cgraph, i + 2, reshape_out)) {
+                    const size_t n_elems = (size_t) ggml_nelements(reshape_out);
+                    sycl::half * dst_f16 = sycl_ctx->try_claim_pending_src1_f16(reshape_out, n_elems);
+                    if (dst_f16 != nullptr &&
+                        ggml_sycl_op_fwht_f16(*sycl_ctx, node->src[1], node, dst_f16, /*write_f32=*/true)) {
+                        sycl_ctx->mark_pending_src1_f16_populated(reshape_out, n_elems);
+                        finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i);
+                        fwht_handled = true;
+                    } else {
+                        clear_pending_src1_caches(sycl_ctx);
+                    }
+                }
+                if (fwht_handled) {
+                    continue;
+                }
+            }
+        }
+
         if (node->op == GGML_OP_FLASH_ATTN_EXT) {
             finish_pending_src1_caches_and_invalidate(sycl_ctx, cgraph, i, i);
         } else {

@@ -521,6 +521,132 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
         return true;
     }
 
+    // rms1 -> mul1 -> add -> (scalar mul) -> rms2 -> mul2; materialize both the residual sum and final mul
+    const bool is_rms_add_rms_5 =
+        ops.size() == 5 &&
+        ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ADD && ops.begin()[3] == GGML_OP_RMS_NORM &&
+        ops.begin()[4] == GGML_OP_MUL;
+    const bool is_rms_add_rms_6 =
+        ops.size() == 6 &&
+        ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL &&
+        ops.begin()[2] == GGML_OP_ADD && ops.begin()[3] == GGML_OP_MUL &&
+        ops.begin()[4] == GGML_OP_RMS_NORM && ops.begin()[5] == GGML_OP_MUL;
+    if (is_rms_add_rms_5 || is_rms_add_rms_6) {
+        if (is_rms_add_rms_5) {
+            if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 2, node_idx + 4 })) {
+                return false;
+            }
+        } else {
+            if (!ggml_can_fuse_subgraph(cgraph, node_idx, ops, { node_idx + 3, node_idx + 5 })) {
+                return false;
+            }
+        }
+
+        const ggml_tensor * rms1      = cgraph->nodes[node_idx];
+        const ggml_tensor * mul1      = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * add       = cgraph->nodes[node_idx + 2];
+        const ggml_tensor * scale_mul = is_rms_add_rms_6 ? cgraph->nodes[node_idx + 3] : nullptr;
+        const ggml_tensor * rms2      = cgraph->nodes[is_rms_add_rms_6 ? node_idx + 4 : node_idx + 3];
+        const ggml_tensor * mul2      = cgraph->nodes[is_rms_add_rms_6 ? node_idx + 5 : node_idx + 4];
+
+        const ggml_tensor * x = rms1->src[0];
+        if (!x || (mul1->src[0] == rms1) == (mul1->src[1] == rms1) ||
+            (add->src[0] == mul1) == (add->src[1] == mul1)) {
+            return false;
+        }
+        const ggml_tensor * w1  = (mul1->src[0] == rms1) ? mul1->src[1] : mul1->src[0];
+        const ggml_tensor * res = (add->src[0] == mul1) ? add->src[1] : add->src[0];
+        if (!w1 || !res) {
+            return false;
+        }
+
+        const ggml_tensor * scale_src = nullptr;
+        if (scale_mul != nullptr) {
+            if ((scale_mul->src[0] == add) == (scale_mul->src[1] == add)) {
+                return false;
+            }
+            scale_src = (scale_mul->src[0] == add) ? scale_mul->src[1] : scale_mul->src[0];
+            if (!scale_src || scale_mul->type != GGML_TYPE_F32 || scale_src->type != GGML_TYPE_F32 ||
+                ggml_nelements(scale_src) != 1 || !ggml_is_contiguous(scale_src)) {
+                return false;
+            }
+        }
+
+        const ggml_tensor * h_out = (scale_mul != nullptr) ? scale_mul : add;
+        if (rms2->src[0] != h_out || (mul2->src[0] == rms2) == (mul2->src[1] == rms2)) {
+            return false;
+        }
+        const ggml_tensor * w2 = (mul2->src[0] == rms2) ? mul2->src[1] : mul2->src[0];
+        if (!w2) {
+            return false;
+        }
+
+        if (x->type != GGML_TYPE_F32 || rms1->type != GGML_TYPE_F32 || mul1->type != GGML_TYPE_F32 ||
+            w1->type != GGML_TYPE_F32 || add->type != GGML_TYPE_F32 || res->type != GGML_TYPE_F32 ||
+            h_out->type != GGML_TYPE_F32 || rms2->type != GGML_TYPE_F32 || mul2->type != GGML_TYPE_F32 ||
+            w2->type != GGML_TYPE_F32) {
+            return false;
+        }
+
+        if (!ggml_are_same_shape(x, rms1) || !ggml_are_same_shape(x, mul1) ||
+            !ggml_are_same_shape(x, res)  || !ggml_are_same_shape(x, add)  ||
+            !ggml_are_same_shape(x, h_out)|| !ggml_are_same_shape(x, rms2) ||
+            !ggml_are_same_shape(x, mul2)) {
+            return false;
+        }
+
+        if (w1->ne[0] != x->ne[0] || ggml_nrows(w1) != 1 || !ggml_is_contiguous(w1) || w1->nb[0] != sizeof(float) ||
+            w2->ne[0] != x->ne[0] || ggml_nrows(w2) != 1 || !ggml_is_contiguous(w2) || w2->nb[0] != sizeof(float)) {
+            return false;
+        }
+
+        float eps1 = 0.0f;
+        float eps2 = 0.0f;
+        memcpy(&eps1, rms1->op_params, sizeof(float));
+        memcpy(&eps2, rms2->op_params, sizeof(float));
+        if (!(eps1 >= 0.0f) || !(eps2 >= 0.0f)) {
+            return false;
+        }
+
+        if (WARP_SIZE != 16 || x->ne[0] < 1024 || x->ne[0] > 8192 || (x->ne[0] % 4) != 0 ||
+            x->ne[1] <= 0 || x->ne[2] <= 0 || x->ne[3] <= 0 ||
+            x->ne[1] > std::numeric_limits<int>::max() ||
+            x->ne[2] > std::numeric_limits<int>::max() ||
+            x->ne[3] > std::numeric_limits<int>::max()) {
+            return false;
+        }
+
+        if (x->nb[0] != sizeof(float) || res->nb[0] != sizeof(float) ||
+            h_out->nb[0] != sizeof(float) || mul2->nb[0] != sizeof(float) ||
+            !ggml_is_contiguous(x) || !ggml_is_contiguous(res) ||
+            !ggml_is_contiguous(h_out) || !ggml_is_contiguous(mul2)) {
+            return false;
+        }
+
+        if (!x->data || !w1->data || !res->data || !h_out->data || !w2->data || !mul2->data ||
+            (scale_src != nullptr && !scale_src->data)) {
+            return false;
+        }
+
+        if ((uintptr_t) x->data % 16 != 0 || (uintptr_t) w1->data % 16 != 0 ||
+            (uintptr_t) res->data % 16 != 0 || (uintptr_t) h_out->data % 16 != 0 ||
+            (uintptr_t) w2->data % 16 != 0 || (uintptr_t) mul2->data % 16 != 0) {
+            return false;
+        }
+
+        if (overlaps(h_out, mul2) ||
+            overlaps(h_out, w1) || overlaps(h_out, w2) || (scale_src != nullptr && overlaps(h_out, scale_src)) ||
+            overlaps(mul2, w1)  || overlaps(mul2, w2)  || (scale_src != nullptr && overlaps(mul2, scale_src)) ||
+            (overlaps(h_out, x) && !same_layout(h_out, x)) ||
+            (overlaps(h_out, res) && !same_layout(h_out, res)) ||
+            (overlaps(mul2, x) && !same_layout(mul2, x)) ||
+            (overlaps(mul2, res) && !same_layout(mul2, res))) {
+            return false;
+        }
+        return true;
+    }
+
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
     }
