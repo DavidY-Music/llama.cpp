@@ -649,3 +649,204 @@ void ggml_sycl_rope_fused(ggml_backend_sycl_context &ctx, ggml_tensor *rope,
     scope_op_debug_print scope_dbg_print(__func__, rope, /*num_src=*/3);
     ggml_sycl_op_rope_impl<true>(ctx, rope, set_rows);
 }
+
+template <int MAX_P, bool is_neox, bool has_ff>
+static void rms_norm_mul_rope_sg16_sycl(
+    const float * x, const float * mul_w, float * dst,
+    const int ne00, const int ne01, const int ne02,
+    const int64_t s01, const int64_t s02, const int64_t s03,
+    const int64_t s1,  const int64_t s2,  const int64_t s3,
+    const int64_t nr, const float eps,
+    const int n_dims, const int n_offs, const int32_t * pos,
+    const float freq_scale, const float freq_base,
+    const float ext_factor, const float attn_factor,
+    const rope_corr_dims corr_dims, const float * freq_factors,
+    dpct::queue_ptr stream) {
+    constexpr int ROWS_PER_WG = 4;
+    constexpr int WG_SIZE     = ROWS_PER_WG * 16;
+    const int64_t n_wg        = (nr + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    const int     n_pairs     = ne00 / 2;
+    const float   theta_scale = n_dims > 0 ? powf(freq_base, -2.0f / n_dims) : 1.0f;
+
+    stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(
+            sycl::nd_range<1>(sycl::range<1>((size_t) n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+            [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(16)]] {
+                const auto    sg    = item.get_sub_group();
+                const int     sg_id = (int) sg.get_group_linear_id();
+                const int     lane  = (int) sg.get_local_linear_id();
+                const int64_t row   = (int64_t) item.get_group(0) * ROWS_PER_WG + sg_id;
+                if (row >= nr) {
+                    return;
+                }
+
+                const int64_t rows_per_sample = (int64_t) ne01 * ne02;
+                const int64_t i3 = row / rows_per_sample;
+                const int64_t i2 = (row - i3 * rows_per_sample) / ne01;
+                const int64_t i1 = row - i3 * rows_per_sample - i2 * ne01;
+
+                const float * x_row = x   + i1 * s01 + i2 * s02 + i3 * s03;
+                float *       d_row = dst + i1 * s1  + i2 * s2  + i3 * s3;
+
+                float x0_reg[MAX_P];
+                float x1_reg[MAX_P];
+                float tmp = 0.0f;
+#pragma unroll
+                for (int k = 0; k < MAX_P; ++k) {
+                    const int pair = lane + k * 16;
+                    if (pair < n_pairs) {
+                        const int i0 = 2 * pair;
+                        int c0, c1;
+                        if (!is_neox || i0 < n_offs || i0 >= n_offs + n_dims) {
+                            c0 = i0;
+                            c1 = i0 + 1;
+                        } else {
+                            const int iw = i0 - n_offs;
+                            c0 = n_offs + iw / 2;
+                            c1 = c0 + n_dims / 2;
+                        }
+                        const float v0 = x_row[c0];
+                        const float v1 = x_row[c1];
+                        x0_reg[k] = v0;
+                        x1_reg[k] = v1;
+                        tmp += v0 * v0 + v1 * v1;
+                    }
+                }
+
+                tmp = sycl::reduce_over_group(sg, tmp, sycl::plus<float>());
+                const float   scale  = sycl::rsqrt(tmp / (float) ne00 + eps);
+                const int32_t pos_i2 = pos[i2];
+
+#pragma unroll
+                for (int k = 0; k < MAX_P; ++k) {
+                    const int pair = lane + k * 16;
+                    if (pair < n_pairs) {
+                        const int i0 = 2 * pair;
+                        if (i0 < n_offs || i0 >= n_offs + n_dims) {
+                            d_row[i0 + 0] = scale * x0_reg[k] * mul_w[i0 + 0];
+                            d_row[i0 + 1] = scale * x1_reg[k] * mul_w[i0 + 1];
+                            continue;
+                        }
+
+                        const int   iw          = i0 - n_offs;
+                        const float theta_base  = pos_i2 * dpct::pow(theta_scale, iw / 2.0f);
+                        const float freq_factor = has_ff ? freq_factors[iw / 2] : 1.0f;
+
+                        float cos_theta;
+                        float sin_theta;
+                        rope_yarn<true>(theta_base / freq_factor, freq_scale, corr_dims, iw,
+                                        ext_factor, attn_factor, cos_theta, sin_theta);
+
+                        const int c0 = is_neox ? (n_offs + iw / 2) : (i0 + 0);
+                        const int c1 = is_neox ? (c0 + n_dims / 2) : (i0 + 1);
+                        const float u0 = scale * x0_reg[k] * mul_w[c0];
+                        const float u1 = scale * x1_reg[k] * mul_w[c1];
+                        d_row[c0] = u0 * cos_theta - u1 * sin_theta;
+                        d_row[c1] = u0 * sin_theta + u1 * cos_theta;
+                    }
+                }
+            });
+    });
+}
+
+template <bool is_neox, bool has_ff>
+static void dispatch_rms_norm_mul_rope_sg16(
+    const float * x, const float * mul_w, float * dst,
+    const int ne00, const int ne01, const int ne02,
+    const int64_t s01, const int64_t s02, const int64_t s03,
+    const int64_t s1,  const int64_t s2,  const int64_t s3,
+    const int64_t nr, const float eps,
+    const int n_dims, const int n_offs, const int32_t * pos,
+    const float freq_scale, const float freq_base,
+    const float ext_factor, const float attn_factor,
+    const rope_corr_dims corr_dims, const float * freq_factors,
+    dpct::queue_ptr stream) {
+    if (ne00 <= 256) {
+        rms_norm_mul_rope_sg16_sycl<8, is_neox, has_ff>(
+            x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
+            n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
+            corr_dims, freq_factors, stream);
+    } else {
+        rms_norm_mul_rope_sg16_sycl<16, is_neox, has_ff>(
+            x, mul_w, dst, ne00, ne01, ne02, s01, s02, s03, s1, s2, s3, nr, eps,
+            n_dims, n_offs, pos, freq_scale, freq_base, ext_factor, attn_factor,
+            corr_dims, freq_factors, stream);
+    }
+}
+
+void ggml_sycl_rms_norm_mul_rope_fused(ggml_backend_sycl_context & ctx, const ggml_tensor * rms_norm, const ggml_tensor * mul, ggml_tensor * rope) {
+    scope_op_debug_print scope_dbg_print(__func__, rope, /*num_src=*/3);
+
+    const ggml_tensor * src0  = rms_norm->src[0];
+    const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+    const ggml_tensor * src1  = rope->src[1];
+    const ggml_tensor * src2  = rope->src[2];
+
+    float eps = 0.0f;
+    memcpy(&eps, rms_norm->op_params, sizeof(float));
+
+    const int64_t ne00 = src0->ne[0];
+    const int64_t ne01 = src0->ne[1];
+    const int64_t ne02 = src0->ne[2];
+    const int64_t nr   = ggml_nrows(src0);
+
+    const size_t ts0  = ggml_type_size(src0->type);
+    const size_t tdst = ggml_type_size(rope->type);
+    const int64_t s01 = src0->nb[1] / ts0;
+    const int64_t s02 = src0->nb[2] / ts0;
+    const int64_t s03 = src0->nb[3] / ts0;
+    const int64_t s1  = rope->nb[1] / tdst;
+    const int64_t s2  = rope->nb[2] / tdst;
+    const int64_t s3  = rope->nb[3] / tdst;
+
+    const int n_dims     = ((const int32_t *) rope->op_params)[1];
+    const int mode       = ((const int32_t *) rope->op_params)[2];
+    const int n_ctx_orig = ((const int32_t *) rope->op_params)[4];
+    const int n_offs     = ((const int32_t *) rope->op_params)[15];
+
+    float freq_base, freq_scale, ext_factor, attn_factor, beta_fast, beta_slow;
+    memcpy(&freq_base,   (const int32_t *) rope->op_params + 5,  sizeof(float));
+    memcpy(&freq_scale,  (const int32_t *) rope->op_params + 6,  sizeof(float));
+    memcpy(&ext_factor,  (const int32_t *) rope->op_params + 7,  sizeof(float));
+    memcpy(&attn_factor, (const int32_t *) rope->op_params + 8,  sizeof(float));
+    memcpy(&beta_fast,   (const int32_t *) rope->op_params + 9,  sizeof(float));
+    memcpy(&beta_slow,   (const int32_t *) rope->op_params + 10, sizeof(float));
+
+    rope_corr_dims corr_dims;
+    ggml_rope_yarn_corr_dims(n_dims, n_ctx_orig, freq_base, beta_fast, beta_slow,
+                             ggml_rope_get_truncate(rope), corr_dims.v);
+
+    const float *   x_dd         = static_cast<const float *>(src0->data);
+    const float *   mul_w_dd     = static_cast<const float *>(mul_w->data);
+    float *         dst_dd       = static_cast<float *>(rope->data);
+    const int32_t * pos          = static_cast<const int32_t *>(src1->data);
+    const float *   freq_factors = src2 ? static_cast<const float *>(src2->data) : nullptr;
+    const bool      is_neox      = (mode & GGML_ROPE_TYPE_NEOX) != 0;
+    dpct::queue_ptr stream       = ctx.stream();
+
+    if (is_neox) {
+        if (freq_factors != nullptr) {
+            dispatch_rms_norm_mul_rope_sg16<true, true>(
+                x_dd, mul_w_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02,
+                s01, s02, s03, s1, s2, s3, nr, eps, n_dims, n_offs, pos,
+                freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, stream);
+        } else {
+            dispatch_rms_norm_mul_rope_sg16<true, false>(
+                x_dd, mul_w_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02,
+                s01, s02, s03, s1, s2, s3, nr, eps, n_dims, n_offs, pos,
+                freq_scale, freq_base, ext_factor, attn_factor, corr_dims, nullptr, stream);
+        }
+    } else {
+        if (freq_factors != nullptr) {
+            dispatch_rms_norm_mul_rope_sg16<false, true>(
+                x_dd, mul_w_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02,
+                s01, s02, s03, s1, s2, s3, nr, eps, n_dims, n_offs, pos,
+                freq_scale, freq_base, ext_factor, attn_factor, corr_dims, freq_factors, stream);
+        } else {
+            dispatch_rms_norm_mul_rope_sg16<false, false>(
+                x_dd, mul_w_dd, dst_dd, (int) ne00, (int) ne01, (int) ne02,
+                s01, s02, s03, s1, s2, s3, nr, eps, n_dims, n_offs, pos,
+                freq_scale, freq_base, ext_factor, attn_factor, corr_dims, nullptr, stream);
+        }
+    }
+}

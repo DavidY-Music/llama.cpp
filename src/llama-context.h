@@ -11,6 +11,7 @@
 
 #include "ggml-cpp.h"
 #include "ggml-opt.h"
+#include "ggml-backend-plan.h"
 
 #include <array>
 #include <map>
@@ -95,6 +96,8 @@ struct llama_context {
 
     ggml_tensor * get_layer_inp_dev() const { return layer_inp_dev; }
     ggml_tensor * get_h_nextn_dev()   const { return h_nextn_dev; }
+    ggml_backend_dev_t get_h_nextn_dev_dev() const { return h_nextn_dev_dev; }
+    uint64_t           get_h_nextn_dev_gen() const { return h_nextn_dev_gen; }
 
     llama_token * get_sampled_tokens() const;
     llama_token   get_sampled_token_ith(int32_t idx);
@@ -136,6 +139,10 @@ struct llama_context {
     // state rows read from the h_nextn device buffer of ctx_src, see llama_set_ctx_state_src()
     bool set_ctx_state_src(llama_context * ctx_src);
     bool supports_state_row() const;
+
+    // state out rows written to the h_nextn device buffer of ctx_dst, see llama_set_ctx_state_dst()
+    bool set_ctx_state_dst(llama_context * ctx_dst);
+    bool supports_state_out_row() const;
     void set_nextn_layer_offset(int32_t offset);
     void set_causal_attn(bool value);
 
@@ -158,7 +165,8 @@ struct llama_context {
                 const llama_ubatch & ubatch,
                     llm_graph_type   gtype,
             llama_memory_context_i * mctx,
-                       ggml_status & ret);
+                       ggml_status & ret,
+                              bool * waited_h_nextn_read = nullptr);
 
     int encode(const llama_batch_ext & batch_inp);
     int decode(const llama_batch_ext & batch_inp);
@@ -266,6 +274,10 @@ private:
 
     ggml_backend_t backend_from_dev(ggml_backend_dev_t dev) const;
 
+    void add_state_peer(llama_context * peer);
+    void remove_state_peer(llama_context * peer);
+    void reset_last_waited_state();
+
     //
     // graph
     //
@@ -277,7 +289,7 @@ public:
     llm_graph_result * get_gf_res_reserve() const;
 
     // returns the result of ggml_backend_sched_graph_compute_async execution
-    ggml_status graph_compute(ggml_cgraph * gf, bool batched);
+    ggml_status graph_compute(ggml_cgraph * gf, bool batched, ggml_backend_sched_plan_t plan = nullptr);
 
     // reserve a graph with a dummy ubatch of the specified size
     ggml_cgraph * graph_reserve(
@@ -376,6 +388,9 @@ private:
         std::vector<uint32_t> probs_count;
         std::vector<uint32_t> candidates_count;
 
+        size_t logits_stride     = 0;
+        size_t candidates_stride = 0;
+
         // optimization
         std::vector<llama_token> token_ids_full_vocab;
     };
@@ -457,6 +472,21 @@ private:
 
     llm_graph_result * gf_res_prev_active = nullptr;
 
+    struct ggml_backend_sched_plan_deleter {
+        void operator()(ggml_backend_sched_plan_t p) const { ggml_backend_sched_plan_free(p); }
+    };
+    using ggml_backend_sched_plan_ptr = std::unique_ptr<ggml_backend_sched_plan, ggml_backend_sched_plan_deleter>;
+
+    static constexpr uint32_t LLAMA_DECODE_CACHE_MAX_TOKENS = 8;
+
+    struct decode_graph_entry {
+        llm_graph_result_ptr        res;
+        ggml_backend_sched_plan_ptr plan;
+    };
+    std::array<decode_graph_entry, LLAMA_DECODE_CACHE_MAX_TOKENS> decode_cache;
+
+    void decode_cache_reset(bool drop_res = false);
+
     // host buffer for the model output (logits and embeddings)
     ggml_backend_buffer_ptr buf_output;
 
@@ -486,6 +516,14 @@ private:
     ggml_backend_event_ptr  ev_h_nextn_read;
     bool ev_h_nextn_written_recorded = false;
     bool ev_h_nextn_read_recorded    = false;
+    uint64_t h_nextn_dev_gen = 0;
+    llama_context * ev_h_nextn_read_recorder = nullptr;
+
+    const llama_context * last_waited_state_src     = nullptr;
+    ggml_backend_t        last_waited_state_backend = nullptr;
+    uint64_t              last_waited_state_src_gen = 0;
+
+    std::vector<llama_context *> state_peers;
 
     // keep copies of the per-sequence memory on the device
     std::map<llama_seq_id, llama_memory_buffers> mem_storage;

@@ -147,25 +147,29 @@ public:
         return has_shift;
     }
 
-    // move cell isrc to idst (used during defrag)
-    //void mv(uint32_t isrc, uint32_t idst) {
-    //    assert(isrc < pos.size());
-    //    assert(idst < pos.size());
+    // move cell isrc to empty cell idst while preserving metadata and seq_pos indices
+    void mv(uint32_t isrc, uint32_t idst) {
+        assert(isrc < pos.size());
+        assert(idst < pos.size());
+        assert(isrc != idst);
 
-    //    assert(pos[idst] == -1);
-    //    assert(pos[isrc] != -1);
+        assert(pos[idst] == -1);
+        assert(seq[idst].none());
+        assert(pos[isrc] != -1);
 
-    //    pos  [idst] = pos  [isrc];
-    //    shift[idst] = shift[isrc];
-    //    seq  [idst] = seq  [isrc];
+        const llama_pos         p = pos[isrc];
+        const llama_kv_cell_ext e = ext[isrc];
+        const llama_pos         s = shift[isrc];
+        const seq_set_t         q = seq[isrc];
 
-    //    pos  [isrc] = -1;
-    //    shift[isrc] =  0;
-    //    seq  [isrc].reset();
+        rm(isrc);
 
-    //    used.erase (isrc);
-    //    used.insert(idst);
-    //}
+        pos_set(idst, p);
+        ext[idst]   = e;
+        shift[idst] = s;
+        seq[idst]   = q;
+        seq_pos_add(idst);
+    }
 
     // copy the state of cells [i, i + n) (used for save/restore the state of the cells)
     llama_kv_cells cp(uint32_t i, uint32_t n) const {

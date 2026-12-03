@@ -494,11 +494,13 @@ extern "C" {
 
     // this tensor...
     enum ggml_tensor_flag {
-        GGML_TENSOR_FLAG_INPUT   =  1, // ...is an input for the GGML compute graph
-        GGML_TENSOR_FLAG_OUTPUT  =  2, // ...is an output for the GGML compute graph
-        GGML_TENSOR_FLAG_PARAM   =  4, // ...contains trainable parameters
-        GGML_TENSOR_FLAG_LOSS    =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
-        GGML_TENSOR_FLAG_COMPUTE = 16, // ...must be computed
+        GGML_TENSOR_FLAG_INPUT     =  1, // ...is an input for the GGML compute graph
+        GGML_TENSOR_FLAG_OUTPUT    =  2, // ...is an output for the GGML compute graph
+        GGML_TENSOR_FLAG_PARAM     =  4, // ...contains trainable parameters
+        GGML_TENSOR_FLAG_LOSS      =  8, // ...defines loss for numerical optimization (multiple loss tensors add up)
+        GGML_TENSOR_FLAG_COMPUTE   = 16, // ...must be computed
+        GGML_TENSOR_FLAG_CAUSAL_BR = 32, // ...is an unmaterialized F16 bottom-right causal mask
+        GGML_TENSOR_FLAG_SWA_BR    = 64, // ...is an unmaterialized F16 bottom-right SWA mask
     };
 
     enum ggml_tri_type {
@@ -727,6 +729,20 @@ extern "C" {
     GGML_API void ggml_set_output(struct ggml_tensor * tensor);
     GGML_API void ggml_set_param(struct ggml_tensor * tensor);
     GGML_API void ggml_set_loss(struct ggml_tensor * tensor);
+    GGML_API void ggml_set_causal_br(struct ggml_tensor * tensor, bool value);
+    GGML_API bool ggml_is_causal_br(const struct ggml_tensor * tensor);
+    GGML_API void    ggml_set_causal_br_n_kv(struct ggml_tensor * tensor, int64_t n_kv_used);
+    GGML_API void    ggml_set_causal_br_n_kv_uniform(struct ggml_tensor * tensor, int64_t n_kv_used);
+    GGML_API int64_t ggml_get_causal_br_n_kv(const struct ggml_tensor * tensor);
+    GGML_API bool    ggml_get_causal_br_uniform(const struct ggml_tensor * tensor);
+    GGML_API void ggml_materialize_causal_br_f16_host(struct ggml_tensor * tensor);
+    GGML_API void ggml_set_swa_br(struct ggml_tensor * tensor, bool value);
+    GGML_API bool ggml_is_swa_br(const struct ggml_tensor * tensor);
+    GGML_API void ggml_set_swa_br_params(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift);
+    GGML_API void ggml_set_swa_br_params_uniform(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift);
+    GGML_API void ggml_get_swa_br_params(const struct ggml_tensor * tensor, int64_t * n_kv_act, int64_t * n_swa, int64_t * ring_head, int64_t * q_shift);
+    GGML_API bool ggml_get_swa_br_uniform(const struct ggml_tensor * tensor);
+    GGML_API void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor);
 
     //
     // operations on tensors with backpropagation

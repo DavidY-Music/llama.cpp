@@ -4215,6 +4215,7 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
                 throw std::invalid_argument("invalid value");
             }
             params.speculative.draft.n_max = value;
+            params.speculative.draft_n_max_explicit = true;
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_LOOKUP, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_DRAFT_N_MAX"));
     add_opt(common_arg(
@@ -4351,6 +4352,56 @@ common_params_context common_params_parser_init(common_params & params, llama_ex
             params.speculative.types.insert(params.speculative.types.end(), types.begin(), types.end());
         }
     ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TYPE"));
+    add_opt(common_arg(
+        {"--spec-tree-strategy"}, "STRATEGY",
+        "tree speculative decoding strategy for MTP: none (linear), tree2_root (tree2), tree2_any, tree3_best_first (tree3) (default: tree3_best_first)",
+        [](common_params & params, const std::string & value) {
+            if (value == "none" || value == "linear") {
+                params.speculative.tree_strategy = COMMON_SPECULATIVE_TREE_NONE;
+            } else if (value == "tree2_root" || value == "tree2") {
+                params.speculative.tree_strategy = COMMON_SPECULATIVE_TREE_ADAPT_ROOT;
+            } else if (value == "tree2_any") {
+                params.speculative.tree_strategy = COMMON_SPECULATIVE_TREE_ADAPT_ANY;
+            } else if (value == "tree3_best_first" || value == "tree3") {
+                params.speculative.tree_strategy = COMMON_SPECULATIVE_TREE_BEST_FIRST;
+            } else {
+                throw std::invalid_argument("invalid value, must be one of: none, linear, tree2_root, tree2, tree2_any, tree3_best_first, tree3");
+            }
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_STRATEGY"));
+    add_opt(common_arg(
+        {"--spec-tree-branches"}, "N",
+        string_format("max branch sequences for tree speculative decoding (1..3, 1 = linear, default: %d)", params.speculative.tree_max_branches),
+        [](common_params & params, int value) {
+            if (value < 1 || value > 3) {
+                throw std::invalid_argument("spec-tree-branches must be between 1 and 3 inclusive");
+            }
+            params.speculative.tree_max_branches = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_BRANCHES"));
+    add_opt(common_arg(
+        {"--spec-tree-verify-max"}, "N",
+        string_format("max target verify tokens including root for tree speculative decoding (2..8, default: %d)", params.speculative.tree_verify_max),
+        [](common_params & params, int value) {
+            if (value < 2 || value > 8) {
+                throw std::invalid_argument("spec-tree-verify-max must be between 2 and 8 inclusive");
+            }
+            params.speculative.tree_verify_max = value;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_VERIFY_MAX"));
+    add_opt(common_arg(
+        {"--spec-tree-p-min"}, "P",
+        string_format("minimum cumulative probability threshold for tree speculative expansion (0.0..1.0, default: %.2f)", (double)params.speculative.tree_p_min),
+        [](common_params & params, const std::string & value) {
+            const std::string text = string_strip(value);
+            size_t pos = 0;
+            const float p_min = std::stof(text, &pos);
+            if (pos != text.size() || !std::isfinite(p_min) || p_min < 0.0f || p_min > 1.0f) {
+                throw std::invalid_argument("spec-tree-p-min must be finite and between 0.0 and 1.0 inclusive");
+            }
+            params.speculative.tree_p_min = p_min;
+        }
+    ).set_spec().set_examples({LLAMA_EXAMPLE_SPECULATIVE, LLAMA_EXAMPLE_SERVER, LLAMA_EXAMPLE_CLI}).set_env("LLAMA_ARG_SPEC_TREE_P_MIN"));
     add_opt(common_arg(
         {"--spec-ngram-mod-n-min"}, "N",
         string_format("minimum number of ngram tokens to use for ngram-based speculative decoding (default: %d)", params.speculative.ngram_mod.n_min),

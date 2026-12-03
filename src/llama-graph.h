@@ -185,6 +185,24 @@ public:
     ggml_tensor * idxs = nullptr; // I64 [n_batch]
 };
 
+// destination rows for h_nextn device buffer writes (set_rows)
+class llm_graph_input_state_out_idxs : public llm_graph_input_i {
+public:
+    llm_graph_input_state_out_idxs() = default;
+    virtual ~llm_graph_input_state_out_idxs() = default;
+
+    void set_input(const llama_ubatch * ubatch) override;
+
+    bool can_reuse(const llm_graph_params & params) override;
+
+    ggml_tensor * idxs = nullptr; // I64 [n_rows]
+
+    int64_t n_dst_rows = 0;
+    bool use_masked = false;
+    bool use_state_out_row = false;
+    bool sink_only = false;
+};
+
 class llm_graph_input_pos : public llm_graph_input_i {
 public:
     llm_graph_input_pos(uint32_t n_pos_per_embd, llama_rope_section_order rope_section_order = LLAMA_ROPE_SECTION_ORDER_TYXZ)
@@ -837,14 +855,21 @@ public:
 
 class llm_graph_input_sampling : public llm_graph_input_i {
 public:
-    llm_graph_input_sampling(std::map<llama_seq_id, llama_sampler *> samplers) :
-        samplers(std::move(samplers)) { }
+    llm_graph_input_sampling(
+            std::map<llama_seq_id, llama_sampler *> samplers,
+            bool use_batch_topk = false,
+            int32_t batch_topk = 0) :
+        samplers(std::move(samplers)),
+        use_batch_topk(use_batch_topk),
+        batch_topk(batch_topk) { }
     virtual ~llm_graph_input_sampling() = default;
 
     void set_input(const llama_ubatch * ubatch) override;
     bool can_reuse(const llm_graph_params & params) override;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
+    bool    use_batch_topk = false;
+    int32_t batch_topk     = 0;
 };
 
 //
@@ -884,6 +909,8 @@ struct llm_graph_params {
     ggml_tensor * layer_inp_src = nullptr; // ctx_other's layer input device buffer (read)
     ggml_tensor * h_nextn_dev   = nullptr; // own h_nextn device buffer (write)
     ggml_tensor * h_nextn_src   = nullptr; // ctx_state_src's h_nextn device buffer (read)
+    ggml_tensor * h_nextn_dst   = nullptr; // ctx_state_dst's h_nextn device buffer (write)
+    bool has_state_out_row      = false;   // whether ubatch carries embd_state_out_row
     const llama_weight_scales * w_scales = nullptr;
 
     std::map<llama_seq_id, llama_sampler *> samplers;
@@ -902,6 +929,8 @@ struct llm_graph_params {
         }
         return true;
     }
+
+    bool samplers_allow_reuse(const llm_graph_params & other) const;
 
     uint32_t n_outputs;
 
@@ -954,18 +983,8 @@ struct llm_graph_params {
             return false;
         }
 
-        if (samplers.size() > 0) {
-            if (!ubatch.data || !other.ubatch.data) {
-                return false;
-            }
-
-            // check that the outputs are the same for all samplers
-            for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-                if (ubatch.output[i]    != other.ubatch.output[i] ||
-                    ubatch.seq_id[i][0] != other.ubatch.seq_id[i][0]) {
-                    return false;
-                }
-            }
+        if (samplers.size() > 0 && !samplers_allow_reuse(other)) {
+            return false;
         }
 
         // TODO: https://github.com/ggml-org/llama.cpp/pull/24340#discussion_r3448035248
@@ -978,10 +997,12 @@ struct llm_graph_params {
             cparams.embeddings_nextn        == other.cparams.embeddings_nextn        &&
             cparams.embeddings_nextn_masked == other.cparams.embeddings_nextn_masked &&
             cparams.causal_attn             == other.cparams.causal_attn             &&
-            layer_inp_dev == other.layer_inp_dev &&
-            layer_inp_src == other.layer_inp_src &&
-            h_nextn_dev   == other.h_nextn_dev   &&
-            h_nextn_src   == other.h_nextn_src   &&
+            layer_inp_dev     == other.layer_inp_dev     &&
+            layer_inp_src     == other.layer_inp_src     &&
+            h_nextn_dev       == other.h_nextn_dev       &&
+            h_nextn_src       == other.h_nextn_src       &&
+            h_nextn_dst       == other.h_nextn_dst       &&
+            has_state_out_row == other.has_state_out_row &&
             model == other.model &&
             gtype == other.gtype &&
             cvec  == other.cvec  &&
@@ -1007,6 +1028,7 @@ public:
     ggml_tensor * get_embd()        const { return t_embd; }
     ggml_tensor * get_embd_pooled() const { return t_embd_pooled; }
     ggml_tensor * get_h_nextn()     const { return t_h_nextn; }
+    ggml_tensor * get_h_nextn_dev() const { return t_h_nextn_dev; }
 
     ggml_tensor * get_layer_inp(int il) const { return t_layer_inp[il]; }
 
@@ -1048,6 +1070,7 @@ public:
     ggml_tensor * t_embd        = nullptr;
     ggml_tensor * t_embd_pooled = nullptr;
     ggml_tensor * t_h_nextn     = nullptr; // [n_embd, n_outputs] hidden state before final output norm
+    ggml_tensor * t_h_nextn_dev = nullptr; // set_rows result when writing h_nextn_dev or h_nextn_dst
 
     std::vector<ggml_tensor *> t_layer_inp;
 
@@ -1057,6 +1080,8 @@ public:
     std::vector<ggml_tensor *> t_candidates;
 
     std::vector<ggml_tensor *> t_sampling_all;
+    ggml_tensor * t_sampled_logits_batch = nullptr;
+    ggml_tensor * t_candidates_batch     = nullptr;
 
     // [0] is the LLAMA_MOE_RANDOM_ROUTING input, the rest are views of it
     std::vector<ggml_tensor *> t_moe_ids;
@@ -1161,6 +1186,7 @@ struct llm_graph_context {
     ggml_tensor * layer_inp_src;
     ggml_tensor * h_nextn_dev;
     ggml_tensor * h_nextn_src;
+    ggml_tensor * h_nextn_dst;
     const llama_weight_scales * w_scales;
 
     std::map<llama_seq_id, llama_sampler *> samplers;

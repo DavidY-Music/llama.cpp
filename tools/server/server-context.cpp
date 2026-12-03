@@ -60,12 +60,27 @@ static common_speculative_output_limits server_output_limits(const common_params
         return { params.n_batch, 1 };
     }
 
+    common_params_speculative spec_params = params.speculative;
+    if (params.n_parallel != 1) {
+        spec_params.tree_strategy = COMMON_SPECULATIVE_TREE_NONE;
+    }
+
     auto result = common_speculative_get_output_limits(
-            params.n_batch, params.n_parallel, common_speculative_n_max(&params.speculative));
+            params.n_batch, params.n_parallel, common_speculative_n_max(&spec_params));
 
     result.total   = std::max<int32_t>(1, result.total);
     result.per_seq = std::max<int32_t>(1, result.per_seq);
     return result;
+}
+
+static void clear_seq_samplers(llama_context * ctx, llama_seq_id id_base, int32_t n_branches) {
+    if (ctx == nullptr) {
+        return;
+    }
+    const int32_t count = std::max<int32_t>(1, n_branches);
+    for (int32_t s = 0; s < count; ++s) {
+        llama_set_sampler(ctx, id_base + s, nullptr);
+    }
 }
 
 // a checkpoint restore dropped tokens the target had accepted - re-accept them rather than verify again
@@ -161,6 +176,7 @@ struct server_batch {
         int32_t decision_order = 0;
         int32_t decision_group = 0;
         int32_t i_embd = -1; // row in embd, -1 if this is a token
+        std::vector<llama_seq_id> seq_ids; // non-empty for multi-seq tree tokens
     };
     std::vector<token> tokens;
     int32_t n_tokens_alloc = 0;
@@ -186,7 +202,23 @@ struct server_batch {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt });
+        tokens.push_back({ id_slot, token, { pos, 0, 0, 0 }, output, is_prompt, 0, 0, -1, {} });
+        return true;
+    }
+
+    bool add_tree_token(llama_seq_id primary_seq, llama_token id, llama_pos pos, const std::vector<llama_seq_id> & seq_ids, bool logits) {
+        if ((int32_t) tokens.size() >= n_tokens_alloc) {
+            return false;
+        }
+        GGML_ASSERT(!seq_ids.empty() && seq_ids[0] == primary_seq);
+        token t;
+        t.id_slot   = 0;
+        t.token     = id;
+        t.pos       = { pos, 0, 0, 0 };
+        t.output    = logits;
+        t.is_prompt = false;
+        t.seq_ids   = seq_ids;
+        tokens.push_back(std::move(t));
         return true;
     }
 
@@ -195,7 +227,7 @@ struct server_batch {
         if ((int32_t)tokens.size() >= n_tokens_alloc) {
             return false;
         }
-        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt });
+        tokens.push_back({ id_slot, LLAMA_TOKEN_NULL, { pos[0], pos[1], pos[2], pos[3] }, output, is_prompt, 0, 0, -1, {} });
         tokens.back().i_embd = (int32_t) (embd.size() / n_embd);
         embd.insert(embd.end(), embd_in, embd_in + n_embd);
         return true;
@@ -255,6 +287,8 @@ struct server_batch {
             const auto & t = tokens[i];
             if (t.i_embd >= 0) {
                 view.add_embd({ embd.data() + (size_t) t.i_embd * n_embd, 1, (size_t) n_embd }, t.pos.data(), t.id_slot, t.output);
+            } else if (!t.seq_ids.empty()) {
+                view.add(t.token, t.pos[0], t.seq_ids, t.output);
             } else {
                 view.add(t.token, t.pos[0], t.id_slot, t.output);
             }
@@ -301,6 +335,9 @@ struct server_slot {
     common_speculative * spec;
 
     llama_tokens spec_draft;
+    common_speculative_tree spec_tree;
+    int32_t tree_max_branches = 1;
+    bool    spec_tree_seqs_synced = false;
 
     // draft candidates per token in spec_draft; only draft-simple and draft-mtp fill it
     std::vector<std::vector<llama_token_data>> spec_draft_q;
@@ -309,6 +346,37 @@ struct server_slot {
     common_prompt_checkpoint spec_ckpt;
     bool spec_is_replay = false;
     std::mt19937 spec_synth_rng;
+
+    void sync_tree_seqs() {
+        if (tree_max_branches <= 1 || ctx_tgt == nullptr) {
+            return;
+        }
+        llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+        if (mem_tgt == nullptr) {
+            return;
+        }
+        for (int32_t s = 1; s < tree_max_branches; ++s) {
+            const llama_seq_id seq_s = id + s;
+            llama_memory_seq_rm(mem_tgt, seq_s, -1, -1);
+            llama_memory_seq_cp(mem_tgt, id, seq_s, -1, -1);
+        }
+        spec_tree_seqs_synced = true;
+    }
+
+    void clear_tree_seqs() {
+        spec_tree.nodes.clear();
+        spec_tree.max_branches = 1;
+        spec_tree.n_dft_steps  = 0;
+        if (tree_max_branches > 1 && ctx_tgt != nullptr) {
+            llama_memory_t mem_tgt = llama_get_memory(ctx_tgt);
+            if (mem_tgt != nullptr) {
+                for (int32_t s = 1; s < tree_max_branches; ++s) {
+                    llama_memory_seq_rm(mem_tgt, id + s, -1, -1);
+                }
+            }
+        }
+        spec_tree_seqs_synced = false;
+    }
 
     // TODO: move members that belong to the task (such as `generated`, `has_new_line`) to task_results_state
     //       see https://github.com/ggml-org/llama.cpp/pull/18283#issuecomment-3710175837
@@ -382,6 +450,7 @@ struct server_slot {
     }
 
     bool prompt_load(server_prompt_cache & prompt_cache, const server_tokens & tokens, const std::vector<common_adapter_lora_info> & lora_new) {
+        clear_tree_seqs();
         bool res = prompt_cache.load(prompt, tokens, lora_new, ctx_tgt, ctx_dft, id);
         if (!res) {
             SLT_WRN(*this, "%s", "failed to load prompt from cache\n");
@@ -393,6 +462,7 @@ struct server_slot {
     void prompt_clear() {
         SLT_TRC(*this, "clearing prompt with %zu tokens\n", prompt.tokens.size());
 
+        clear_tree_seqs();
         mem.seq_rm(id, -1, -1);
 
         prompt.clear();
@@ -404,7 +474,14 @@ struct server_slot {
     // sampling
     json json_schema;
 
+    struct llama_sampler_deleter {
+        void operator()(llama_sampler * s) { llama_sampler_free(s); }
+    };
+
+    using llama_sampler_ptr = std::unique_ptr<llama_sampler, llama_sampler_deleter>;
+
     common_sampler_ptr smpl;
+    std::vector<llama_sampler_ptr> gpu_topk_smpls;
 
     llama_token sampled; // in speculative mode, this is the last accepted token
 
@@ -447,6 +524,7 @@ struct server_slot {
         stopping_word  = "";
         n_sent_text    = 0;
 
+        clear_tree_seqs();
         if (can_speculate()) {
             spec_draft.clear();
             spec_i_batch.clear();
@@ -465,7 +543,8 @@ struct server_slot {
 
         n_predict_max = -1;
 
-        llama_set_sampler(ctx_tgt, id, nullptr);
+        clear_seq_samplers(ctx_tgt, id, tree_max_branches);
+        gpu_topk_smpls.clear();
 
         // clear alora start
         alora_invocation_start = -1;
@@ -609,6 +688,10 @@ struct server_slot {
             n_draft_max = std::min(n_draft_max, n_remaining() - 1);
         }
 
+        if (tree_max_branches > 1 && spec != nullptr && common_speculative_is_tree_enabled(spec)) {
+            n_draft_max = std::min(n_draft_max, common_speculative_n_max(spec));
+        }
+
         SLT_DBG(*this, "max possible draft: %d\n", n_draft_max);
 
         return n_draft_max;
@@ -619,7 +702,35 @@ struct server_slot {
         bool add_ok = true;
         // the audio stream has no token before the first step, track the position with a dummy token
         const llama_token tok_track = sampled == LLAMA_TOKEN_NULL ? 0 : sampled;
-        if (spec_draft.empty()) {
+        if (!spec_tree.nodes.empty()) {
+            GGML_ASSERT(batch.size() == 0);
+            GGML_ASSERT(spec_i_batch.empty());
+            GGML_ASSERT(spec_draft.empty());
+            GGML_ASSERT(tree_max_branches > 1 && spec_tree.nodes.size() > 1);
+
+            if (!spec_tree_seqs_synced) {
+                sync_tree_seqs();
+            }
+
+            const llama_pos pos0 = prompt.tokens.pos_next();
+            SLT_DBG(*this, "generate_tree_draft: id=%d, #tokens=%zu, #nodes=%zu, pos0=%d\n",
+                    sampled, prompt.tokens.size(), spec_tree.nodes.size(), pos0);
+
+            for (size_t u = 0; u < spec_tree.nodes.size(); ++u) {
+                const auto & node = spec_tree.nodes[u];
+                std::vector<llama_seq_id> seq_ids;
+                seq_ids.reserve(tree_max_branches);
+                for (int32_t s = 0; s < tree_max_branches; ++s) {
+                    if (node.seq_mask & (1u << s)) {
+                        seq_ids.push_back(id + s);
+                    }
+                }
+                GGML_ASSERT(!seq_ids.empty());
+                GGML_ASSERT(seq_ids[0] == id + node.primary_seq);
+                spec_i_batch.push_back(batch.size());
+                add_ok &= batch.add_tree_token(id + node.primary_seq, node.tok, pos0 + node.depth, seq_ids, true);
+            }
+        } else if (spec_draft.empty()) {
             // no speculative decoding
             i_batch = batch.size();
 
@@ -639,6 +750,15 @@ struct server_slot {
                 if (audio_stream) {
                     inp_embd.clear(); // rows are consumed, the next step produces new ones
                 }
+            } else if (tree_max_branches > 1 && spec != nullptr && common_speculative_is_tree_enabled(spec)) {
+                if (!spec_tree_seqs_synced) {
+                    sync_tree_seqs();
+                }
+                std::vector<llama_seq_id> seq_ids(tree_max_branches);
+                for (int32_t s = 0; s < tree_max_branches; ++s) {
+                    seq_ids[s] = id + s;
+                }
+                add_ok &= batch.add_tree_token(id, sampled, prompt.tokens.pos_next(), seq_ids, true);
             } else {
                 add_ok &= batch.add(id, sampled, prompt.tokens.pos_next(), true, false);
             }
@@ -1076,6 +1196,9 @@ public:
 
     ~server_context_impl() {
         if (!sleeping) {
+            // clear slots and prompt cache before destroy() so pooled buffers return before draining
+            slots.clear();
+            prompt_cache.reset();
             // destroy() is already called when entering sleeping state
             // we don't call it again here to avoid double free
             destroy();
@@ -1095,9 +1218,13 @@ private:
     // use server_context methods instead
 
     common_params params_base;
+    bool has_desired_tree_config = false;
+    enum common_speculative_tree_strategy desired_tree_strategy = COMMON_SPECULATIVE_TREE_NONE;
+    int32_t desired_tree_max_branches = 1;
 
     // note: keep these alive - they determine the lifetime of the model, context, etc.
     common_init_result_ptr llama_init;
+    std::shared_ptr<common_ckpt_buffer_pool> ckpt_pool;
 
     llama_context * ctx_tgt = nullptr;
 
@@ -1156,6 +1283,25 @@ private:
     int64_t t_last_load_progress_ms = 0;
 
     void destroy() {
+        // demote live pinned checkpoints to pageable and drain pool on the main thread before tearing down backends
+        for (auto & slot : slots) {
+            for (const auto & ckpt : slot.prompt.checkpoints) {
+                common_ckpt_buffer_pool::demote_checkpoint(ckpt);
+            }
+            slot.spec_ckpt.data_tgt.demote_to_pageable();
+        }
+        if (prompt_cache) {
+            for (const auto & state : prompt_cache->states) {
+                for (const auto & ckpt : state.prompt.checkpoints) {
+                    common_ckpt_buffer_pool::demote_checkpoint(ckpt);
+                }
+            }
+        }
+        if (ckpt_pool) {
+            ckpt_pool->drain();
+            ckpt_pool.reset();
+        }
+
         spec.reset();
         spec_init.reset();
 
@@ -1230,10 +1376,26 @@ private:
 
         const bool is_resume = sleeping;
 
+        if (!is_resume) {
+            desired_tree_strategy     = params.speculative.tree_strategy;
+            desired_tree_max_branches = params.speculative.tree_max_branches;
+            has_desired_tree_config   = true;
+        }
+
         params_base = params;
-        const auto output_limits = server_output_limits(params_base);
-        params_base.n_outputs_max = output_limits.total;
-        params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        if (has_desired_tree_config) {
+            // restore desired tree config so sleep/wake re-evaluates headroom cleanly
+            params_base.speculative.tree_strategy     = desired_tree_strategy;
+            params_base.speculative.tree_max_branches = desired_tree_max_branches;
+            params_base.n_seq_max_override            = 0;
+        }
+
+        auto apply_output_limits = [&]() {
+            const auto output_limits = server_output_limits(params_base);
+            params_base.n_outputs_max         = output_limits.total;
+            params_base.n_outputs_max_per_seq = output_limits.per_seq;
+        };
+        apply_output_limits();
 
         const bool has_mmproj = !params.mmproj.path.empty();
         const bool has_draft = params.speculative.has_dft();
@@ -1319,211 +1481,338 @@ private:
 
         // note: the draft / MTP context is fitted together with the target model, see common_fit_extra_model
 
+        auto downgrade_tree_to_linear = [&]() {
+            params_base.speculative.tree_strategy     = COMMON_SPECULATIVE_TREE_NONE;
+            params_base.speculative.tree_max_branches = 1;
+            params_base.n_seq_max_override            = 0;
+            apply_output_limits();
+        };
+
+        if (spec_mtp && desired_tree_strategy != COMMON_SPECULATIVE_TREE_NONE && desired_tree_max_branches >= 2) {
+            std::string ineligible_reason;
+            if (params_base.n_parallel != 1) {
+                ineligible_reason = string_format("n_parallel=%d != 1", params_base.n_parallel);
+            } else if (params_base.n_batch < params_base.speculative.tree_verify_max) {
+                ineligible_reason = string_format("n_batch=%d < tree_verify_max=%d",
+                        params_base.n_batch, params_base.speculative.tree_verify_max);
+            } else if (params_base.speculative.draft.probabilistic) {
+                ineligible_reason = "probabilistic draft sampling is enabled";
+            }
+
+            if (!ineligible_reason.empty()) {
+                SRV_WRN("tree MTP ineligible (%s); falling back to linear MTP\n", ineligible_reason.c_str());
+                downgrade_tree_to_linear();
+            } else {
+                const int32_t req_branches =
+                    (desired_tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ROOT ||
+                     desired_tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ANY)
+                    ? std::min(desired_tree_max_branches, 2)
+                    : std::min(desired_tree_max_branches, 3);
+
+                std::string headroom_reason;
+                if (common_check_tree_mtp_vram_headroom(params_base, req_branches, 1024ULL * 1024 * 1024, headroom_reason)) {
+                    params_base.n_seq_max_override            = req_branches;
+                    params_base.kv_unified                    = true;
+                    params_base.speculative.tree_max_branches = req_branches;
+                    apply_output_limits();
+                    SRV_INF("tree MTP enabled (strategy=%d, branches=%d, verify_max=%d, kv_unified=%s, swa_full=%s)\n",
+                            (int) desired_tree_strategy, req_branches, params_base.speculative.tree_verify_max,
+                            params_base.kv_unified ? "true" : "false",
+                            params_base.swa_full ? "true" : "false");
+                } else {
+                    SRV_WRN("tree MTP VRAM headroom check failed (%s); falling back to linear MTP\n", headroom_reason.c_str());
+                    downgrade_tree_to_linear();
+                }
+            }
+        } else {
+            params_base.n_seq_max_override = 0;
+            if (!spec_mtp || desired_tree_max_branches < 2 || desired_tree_strategy == COMMON_SPECULATIVE_TREE_NONE) {
+                params_base.speculative.tree_strategy     = COMMON_SPECULATIVE_TREE_NONE;
+                params_base.speculative.tree_max_branches = 1;
+            }
+            apply_output_limits();
+        }
+
         // attach a progress callback
         {
             params_base.load_progress_callback = load_progress_callback;
             params_base.load_progress_callback_user_data = &load_progress_text;
         }
 
-        llama_init = common_init_from_params(params_base);
+        auto release_partial_init = [&]() {
+            slots.clear();
+            spec.reset();
+            spec_init.reset();
+            ctx_dft   = nullptr;
+            model_dft = nullptr;
+            llama_init.reset();
+            ctx_tgt   = nullptr;
+            model_tgt = nullptr;
+            mtmd_free(mctx);
+            mctx = nullptr;
+            params_base.speculative.draft.ctx_tgt = nullptr;
+            params_base.speculative.draft.ctx_dft = nullptr;
+        };
 
-        model_tgt = llama_init->model();
-        ctx_tgt   = llama_init->context();
+        for (int attempt = 0; attempt < 2; ++attempt) {
+            const bool can_retry_linear = (attempt == 0 && params_base.n_seq_max_override > 0);
+            try {
+                llama_init = common_init_from_params(params_base);
 
-        if (model_tgt == nullptr) {
-            SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
-            return false;
-        }
+                model_tgt = llama_init ? llama_init->model() : nullptr;
+                ctx_tgt   = llama_init ? llama_init->context() : nullptr;
 
-        if (ctx_tgt == nullptr) {
-            SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
-            return false;
-        }
-
-        vocab = llama_model_get_vocab(model_tgt);
-
-        try {
-            decision.init(model_tgt);
-        } catch (const std::exception & e) {
-            SRV_ERR("failed to init decision model: %s\n", e.what());
-            return false;
-        }
-
-        n_ctx = llama_n_ctx(ctx_tgt);
-
-        add_bos_token = llama_vocab_get_add_bos(vocab);
-
-        if (has_spec) {
-            // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
-            load_progress_callback(0.0f, &load_progress_spec);
-            load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
-
-            {
-                common_params params_dft = common_base_params_to_speculative(params_base);
-
-                // progress callback
-                params_dft.load_progress_callback           = load_progress_callback;
-                params_dft.load_progress_callback_user_data = &load_progress_spec;
-
-                spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
-                model_dft = spec_init->model();
-                ctx_dft   = spec_init->context();
-
-                if (has_draft && model_dft == nullptr) {
-                    SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
+                if (model_tgt == nullptr) {
+                    if (can_retry_linear) {
+                        release_partial_init();
+                        SRV_WRN("%s", "tree MTP target model load failed; retrying with linear fallback\n");
+                        downgrade_tree_to_linear();
+                        continue;
+                    }
+                    SRV_ERR("failed to load model, '%s'\n", params_base.model.path.c_str());
                     return false;
                 }
 
-                if (ctx_dft == nullptr) {
-                    SRV_ERR("%s", "failed to create MTP context\n");
+                if (ctx_tgt == nullptr) {
+                    if (can_retry_linear) {
+                        release_partial_init();
+                        SRV_WRN("%s", "tree MTP target context creation failed; retrying with linear fallback\n");
+                        downgrade_tree_to_linear();
+                        continue;
+                    }
+                    SRV_ERR("failed to create_context with model '%s'\n", params_base.model.path.c_str());
                     return false;
                 }
 
-                params_base.speculative.draft.ctx_tgt = ctx_tgt;
-                params_base.speculative.draft.ctx_dft = ctx_dft;
-            }
+                vocab = llama_model_get_vocab(model_tgt);
 
-            load_progress_callback(1.0f, &load_progress_spec);
-        }
+                try {
+                    decision.init(model_tgt);
+                } catch (const std::exception & e) {
+                    SRV_ERR("failed to init decision model: %s\n", e.what());
+                    return false;
+                }
 
-        if (has_mmproj) {
-            if (callback_state) {
-                callback_state(SERVER_STATE_LOADING, {{"stage", "mmproj_model"}});
-            }
+                n_ctx = llama_n_ctx(ctx_tgt);
 
-            if (!is_resume) {
-                mtmd_helper_log_set(common_log_default_callback, nullptr);
-            }
+                add_bos_token = llama_vocab_get_add_bos(vocab);
 
-            // the image must fit in one ubatch if the model needs non-causal attention on it
-            // a non-causal model also has the text of the prompt in that ubatch, leave half of it to the text
-            {
-                const int n_ubatch = llama_n_ubatch(ctx_tgt);
-                const bool is_mixed = use_mixed_batch();
-                if (is_mixed || mmproj_usage.use_non_causal) {
-                    const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
-                    if (mmproj_usage.image_max_tokens > n_max) {
-                        SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
-                                is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
-                        SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
-                        mparams.image_max_tokens = n_max;
-                        mparams.image_min_tokens = std::min(mparams.image_min_tokens, n_max);
+                if (has_spec) {
+                    // spec_mtp doesn't use load a model internally, so we report 0.0 and 1.0 manually
+                    load_progress_callback(0.0f, &load_progress_spec);
+                    load_progress_spec.t_last_load_progress_ms = 0;  // reset so internal cbs aren't delayed
+
+                    {
+                        common_params params_dft = common_base_params_to_speculative(params_base);
+
+                        // progress callback
+                        params_dft.load_progress_callback           = load_progress_callback;
+                        params_dft.load_progress_callback_user_data = &load_progress_spec;
+
+                        spec_init = common_speculative_init_from_params(params_dft, model_tgt, ctx_tgt);
+                        model_dft = spec_init ? spec_init->model() : nullptr;
+                        ctx_dft   = spec_init ? spec_init->context() : nullptr;
+
+                        if (has_draft && model_dft == nullptr) {
+                            if (can_retry_linear) {
+                                release_partial_init();
+                                SRV_WRN("%s", "tree MTP draft model load failed; retrying with linear fallback\n");
+                                downgrade_tree_to_linear();
+                                continue;
+                            }
+                            SRV_ERR("failed to load draft model, '%s'\n", params_dft.model.path.c_str());
+                            return false;
+                        }
+
+                        if (ctx_dft == nullptr) {
+                            if (can_retry_linear) {
+                                release_partial_init();
+                                SRV_WRN("%s", "tree MTP draft context creation failed; retrying with linear fallback\n");
+                                downgrade_tree_to_linear();
+                                continue;
+                            }
+                            SRV_ERR("%s", "failed to create MTP context\n");
+                            return false;
+                        }
+
+                        params_base.speculative.draft.ctx_tgt = ctx_tgt;
+                        params_base.speculative.draft.ctx_dft = ctx_dft;
+                    }
+
+                    load_progress_callback(1.0f, &load_progress_spec);
+                }
+
+                if (has_mmproj) {
+                    if (callback_state) {
+                        callback_state(SERVER_STATE_LOADING, {{"stage", "mmproj_model"}});
+                    }
+
+                    if (!is_resume) {
+                        mtmd_helper_log_set(common_log_default_callback, nullptr);
+                    }
+
+                    mtmd_context_params mparams_cur = mparams;
+
+                    // the image must fit in one ubatch if the model needs non-causal attention on it
+                    // a non-causal model also has the text of the prompt in that ubatch, leave half of it to the text
+                    {
+                        const int n_ubatch = llama_n_ubatch(ctx_tgt);
+                        const bool is_mixed = use_mixed_batch();
+                        if (is_mixed || mmproj_usage.use_non_causal) {
+                            const int n_max = is_mixed ? n_ubatch / 2 : n_ubatch;
+                            if (mmproj_usage.image_max_tokens > n_max) {
+                                SRV_WRN("cap image_max_tokens (original=%d) to %d (n_ubatch = %d) because %s\n", mmproj_usage.image_max_tokens, n_max, n_ubatch,
+                                        is_mixed ? "the model processes the prompt in one ubatch" : "model needs non-causal attention on image");
+                                SRV_WRN("%s\n", "increase n_ubatch (-ub) to increase vision token budget");
+                                mparams_cur.image_max_tokens = n_max;
+                                mparams_cur.image_min_tokens = std::min(mparams_cur.image_min_tokens, n_max);
+                            }
+                        }
+                    }
+
+                    mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams_cur);
+                    if (mctx == nullptr) {
+                        if (can_retry_linear) {
+                            release_partial_init();
+                            SRV_WRN("%s", "tree MTP multimodal init failed; retrying with linear fallback\n");
+                            downgrade_tree_to_linear();
+                            continue;
+                        }
+                        SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
+                        return false;
+                    }
+                    SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+
+                    init_opt.video_params.fps_target = params_base.video_fps;
+                    init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
+                    init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
+                                        ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
+
+                    if (params_base.ctx_shift) {
+                        params_base.ctx_shift = false;
+                        SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
+                    }
+
+                    if (params_base.n_cache_reuse) {
+                        params_base.n_cache_reuse = 0;
+                        SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
                     }
                 }
-            }
 
-            mctx = mtmd_init_from_file(mmproj_path.c_str(), model_tgt, mparams);
-            if (mctx == nullptr) {
-                SRV_ERR("failed to load multimodal model, '%s'\n", mmproj_path.c_str());
-                return false;
-            }
-            SRV_INF("loaded multimodal model, '%s'\n", mmproj_path.c_str());
+                mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
+                // the helper only knows about the built-in video decoder
+                mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
 
-            init_opt.video_params.fps_target = params_base.video_fps;
-            init_opt.video_params.timestamp_interval_ms = params_base.video_timestamp_interval_ms;
-            init_opt.video_params.ffmpeg_bin_dir = params_base.video_ffmpeg_bin_dir.empty()
-                                ? nullptr : params_base.video_ffmpeg_bin_dir.c_str();
+                if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
+                    if (params_base.ctx_shift) {
+                        params_base.ctx_shift = false;
+                        SRV_WRN("%s\n", "ctx_shift is not supported by this context, it will be disabled");
+                    }
 
-            if (params_base.ctx_shift) {
-                params_base.ctx_shift = false;
-                SRV_WRN("%s\n", "ctx_shift is not supported by multimodal, it will be disabled");
-            }
-
-            if (params_base.n_cache_reuse) {
-                params_base.n_cache_reuse = 0;
-                SRV_WRN("%s\n", "cache_reuse is not supported by multimodal, it will be disabled");
-            }
-        }
-
-        mtmd_cap = mtmd_helper_get_capabilities(model_tgt, mctx);
-        // the helper only knows about the built-in video decoder
-        mtmd_cap.video = mtmd_cap.video || (mtmd_cap.vision && init_opt.video_params.decoder != nullptr);
-
-        if (!llama_memory_can_shift(llama_get_memory(ctx_tgt))) {
-            if (params_base.ctx_shift) {
-                params_base.ctx_shift = false;
-                SRV_WRN("%s\n", "ctx_shift is not supported by this context, it will be disabled");
-            }
-
-            if (params_base.n_cache_reuse) {
-                params_base.n_cache_reuse = 0;
-                SRV_WRN("%s\n", "cache_reuse is not supported by this context, it will be disabled");
-            }
-        }
-
-        if (llama_model_n_swa(model_tgt) == 0) {
-            if (params_base.swa_full) {
-                params_base.swa_full = false;
-                SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
-            }
-        }
-
-        n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
-
-        // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
-        n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
-
-        // Necessary similarity of prompt for slot selection
-        slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
-
-        const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
-
-        {
-            // note: the capping itself is done in n_ctx_slot(), here we only report it
-            const int n_ctx_seq = llama_n_ctx_seq(ctx_tgt);
-
-            if (params_base.kv_unified_per_slot > 0) {
-                if (n_ctx_seq > params_base.kv_unified_per_slot) {
-                    SRV_INF("capping per-slot context (%d) to --kv-unified-per-slot (%d)\n",
-                            n_ctx_seq, params_base.kv_unified_per_slot);
-                } else if (params_base.kv_unified_per_slot > n_ctx_seq) {
-                    // cap is above the per-slot pool capacity, so it can never bind
-                    SRV_WRN(
-                        "--kv-unified-per-slot (%d) exceeds the per-slot pool capacity (%d) - cap has no effect, "
-                        "slots are limited to %d (raise the KV pool with -c, or unset -c to size it to "
-                        "n_parallel * kv_unified_per_slot)\n",
-                        params_base.kv_unified_per_slot, n_ctx_seq, n_ctx_seq);
+                    if (params_base.n_cache_reuse) {
+                        params_base.n_cache_reuse = 0;
+                        SRV_WRN("%s\n", "cache_reuse is not supported by this context, it will be disabled");
+                    }
                 }
-            }
 
-            const int n_ctx_capped = params_base.kv_unified_per_slot > 0 ?
-                std::min(n_ctx_seq, params_base.kv_unified_per_slot) : n_ctx_seq;
+                if (llama_model_n_swa(model_tgt) == 0) {
+                    if (params_base.swa_full) {
+                        params_base.swa_full = false;
+                        SRV_WRN("%s\n", "swa_full is not supported by this model, it will be disabled");
+                    }
+                }
 
-            if (n_ctx_capped > n_ctx_train) {
-                SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n",
-                        n_ctx_capped, n_ctx_train);
-            }
-        }
+                n_swa = params_base.swa_full ? 0 : llama_model_n_swa(model_tgt);
 
-        slots.clear();
+                // the min position of a hybrid memory is the position of its recurrent state, not the start of the SWA window
+                n_swa_reuse = llama_model_is_recurrent(model_tgt) || llama_model_is_hybrid(model_tgt) ? 0 : n_swa;
 
-        ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-            SRV_WRN("%s", "speculative decoding not supported by this context\n");
-        }
+                // Necessary similarity of prompt for slot selection
+                slot_sched.slot_prompt_similarity = params_base.slot_prompt_similarity;
 
-        if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
-            SRV_TRC("%s", "speculative decoding will use checkpoints\n");
-        }
+                const int n_ctx_train = llama_model_n_ctx_train(model_tgt);
 
-        // setup slots
-        SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
-                params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+                {
+                    // note: the capping itself is done in n_ctx_slot(), here we only report it
+                    const int n_ctx_seq = llama_n_ctx_seq(ctx_tgt);
 
-        // initialize slots
-        for (int i = 0; i < params_base.n_parallel; i++) {
-            slots.emplace_back();
-        }
+                    if (params_base.kv_unified_per_slot > 0) {
+                        if (n_ctx_seq > params_base.kv_unified_per_slot) {
+                            SRV_INF("capping per-slot context (%d) to --kv-unified-per-slot (%d)\n",
+                                    n_ctx_seq, params_base.kv_unified_per_slot);
+                        } else if (params_base.kv_unified_per_slot > n_ctx_seq) {
+                            // cap is above the per-slot pool capacity, so it can never bind
+                            SRV_WRN(
+                                "--kv-unified-per-slot (%d) exceeds the per-slot pool capacity (%d) - cap has no effect, "
+                                "slots are limited to %d (raise the KV pool with -c, or unset -c to size it to "
+                                "n_parallel * kv_unified_per_slot)\n",
+                                params_base.kv_unified_per_slot, n_ctx_seq, n_ctx_seq);
+                        }
+                    }
 
-        // try speculative decoding
-        if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
-            try {
-                spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                    const int n_ctx_capped = params_base.kv_unified_per_slot > 0 ?
+                        std::min(n_ctx_seq, params_base.kv_unified_per_slot) : n_ctx_seq;
+
+                    if (n_ctx_capped > n_ctx_train) {
+                        SRV_WRN("the slot context (%d) exceeds the training context of the model (%d) - capping\n",
+                                n_ctx_capped, n_ctx_train);
+                    }
+                }
+
+                slots.clear();
+
+                ctx_tgt_seq_rm_type = common_context_can_seq_rm(ctx_tgt);
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+                    SRV_WRN("%s", "speculative decoding not supported by this context\n");
+                }
+
+                if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL) {
+                    SRV_TRC("%s", "speculative decoding will use checkpoints\n");
+                }
+
+                // setup slots
+                SRV_INF("initializing, n_slots = %d, n_ctx_slot = %d, kv_unified = '%s'\n",
+                        params_base.n_parallel, n_ctx_slot(), params_base.kv_unified ? "true" : "false");
+
+                // initialize slots
+                for (int i = 0; i < params_base.n_parallel; i++) {
+                    slots.emplace_back();
+                }
+
+                // try speculative decoding
+                if (ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO) {
+                    try {
+                        spec.reset(common_speculative_init(params_base.speculative, params_base.n_parallel));
+                    } catch (const std::exception & e) {
+                        if (can_retry_linear) {
+                            release_partial_init();
+                            SRV_WRN("tree MTP speculative init failed (%s); retrying with linear fallback\n", e.what());
+                            downgrade_tree_to_linear();
+                            continue;
+                        }
+                        SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
+                        if (params_base.speculative.has_synth()) {
+                            return false;
+                        }
+                    }
+                }
+
+                if (can_retry_linear && has_spec && ctx_tgt_seq_rm_type != COMMON_CONTEXT_SEQ_RM_TYPE_NO && !spec) {
+                    release_partial_init();
+                    SRV_WRN("%s", "tree MTP speculative context was null; retrying with linear fallback\n");
+                    downgrade_tree_to_linear();
+                    continue;
+                }
+
+                break;
             } catch (const std::exception & e) {
-                SRV_ERR("failed to initialize speculative decoding context: %s\n", e.what());
-                if (params_base.speculative.has_synth()) {
-                    return false;
+                if (can_retry_linear) {
+                    release_partial_init();
+                    SRV_WRN("tree MTP init threw exception (%s); retrying with linear fallback\n", e.what());
+                    downgrade_tree_to_linear();
+                    continue;
                 }
+                throw;
             }
         }
 
@@ -1544,15 +1833,35 @@ private:
             return false;
         }
 
+        bool tree_active = false;
+        if (spec && params_base.n_parallel == 1 &&
+                params_base.speculative.tree_strategy != COMMON_SPECULATIVE_TREE_NONE &&
+                params_base.speculative.tree_max_branches >= 2) {
+            if (ctx_tgt_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_PART &&
+                    common_speculative_is_tree_enabled(spec.get())) {
+                tree_active = true;
+            } else {
+                const bool was_tree_enabled = common_speculative_is_tree_enabled(spec.get());
+                common_speculative_set_tree_enabled(spec.get(), false);
+                SRV_WRN("tree MTP runtime guard disabled tree mode (seq_rm_type=%d, tree_enabled=%d); falling back to linear\n",
+                        (int) ctx_tgt_seq_rm_type, (int) was_tree_enabled);
+                params_base.speculative.tree_strategy     = COMMON_SPECULATIVE_TREE_NONE;
+                params_base.speculative.tree_max_branches = 1;
+            }
+        } else if (spec) {
+            common_speculative_set_tree_enabled(spec.get(), false);
+        }
+
         for (int i = 0; i < params_base.n_parallel; i++) {
             server_slot & slot = slots[i];
 
-            slot.id      = i;
-            slot.ctx_tgt = ctx_tgt;
-            slot.ctx_dft = ctx_dft;
+            slot.id                = i;
+            slot.ctx_tgt           = ctx_tgt;
+            slot.ctx_dft           = ctx_dft;
             slot.mem.init(ctx_tgt, ctx_dft);
-            slot.spec    = spec.get();
-            slot.n_ctx   = n_ctx_slot();
+            slot.spec              = spec.get();
+            slot.tree_max_branches = (tree_active && i == 0) ? params_base.speculative.tree_max_branches : 1;
+            slot.n_ctx             = n_ctx_slot();
 
             slot.mctx                   = mctx;
             slot.prompt.tokens.has_mtmd = mctx != nullptr;
@@ -1637,9 +1946,40 @@ private:
         }
         SRV_TRC("%s", "for more info see https://github.com/ggml-org/llama.cpp/pull/16391\n");
 
+        ckpt_pool.reset();
         if (params_base.n_ctx_checkpoints > 0) {
+            ggml_backend_dev_t ckpt_dev = nullptr;
+            ggml_backend_buffer_type_t host_buft = nullptr;
+            for (ggml_backend_dev_t dev : params_base.devices) {
+                if (dev != nullptr && ggml_backend_dev_type(dev) != GGML_BACKEND_DEVICE_TYPE_CPU) {
+                    ggml_backend_buffer_type_t buft = ggml_backend_dev_host_buffer_type(dev);
+                    if (buft != nullptr) {
+                        ckpt_dev = dev;
+                        host_buft = buft;
+                        break;
+                    }
+                }
+            }
+            const bool has_explicit_none = params_base.devices.size() == 1 && params_base.devices[0] == nullptr;
+            if (!has_explicit_none && host_buft == nullptr && params_base.n_gpu_layers != 0) {
+                ggml_backend_dev_t dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_GPU);
+                ggml_backend_buffer_type_t buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                if (buft == nullptr) {
+                    dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_IGPU);
+                    buft = dev ? ggml_backend_dev_host_buffer_type(dev) : nullptr;
+                }
+                if (buft != nullptr) {
+                    ckpt_dev = dev;
+                    host_buft = buft;
+                }
+            }
+            ckpt_pool = std::make_shared<common_ckpt_buffer_pool>(host_buft, (size_t) std::max(params_base.n_ctx_checkpoints, 0));
             SRV_TRC("context checkpoints enabled, max = %d, min spacing = %d\n",
                     params_base.n_ctx_checkpoints, params_base.checkpoint_min_step);
+            SRV_INF("checkpoint buffer pool: device = %s, pinned = %s, max_pinned_mib = %.1f\n",
+                    ckpt_dev ? ggml_backend_dev_name(ckpt_dev) : "CPU",
+                    ckpt_pool->has_pinned_support() ? "true" : "false",
+                    ckpt_pool->get_max_pinned_bytes() / (1024.0 * 1024.0));
         } else {
             SRV_TRC("%s", "context checkpoints disabled\n");
         }
@@ -2058,11 +2398,50 @@ private:
             // TODO: check verify if this actually works with TTS
             use_backend_sampling &= task.type != SERVER_TASK_TYPE_TTS;
 
+            const char * env_gpu_verify_topk = std::getenv("LLAMA_GPU_VERIFY_TOPK");
+            const bool   enable_gpu_verify_topk = !env_gpu_verify_topk || env_gpu_verify_topk[0] != '0';
+
             // TODO: tmp until backend sampling is fully implemented
             if (use_backend_sampling) {
+                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                slot.gpu_topk_smpls.clear();
                 llama_set_sampler(ctx_tgt, slot.id, common_sampler_get(slot.smpl.get()));
+                if (spec && slot.tree_max_branches > 1) {
+                    common_speculative_set_tree_enabled(spec.get(), false);
+                    slot.clear_tree_seqs();
+                }
+            } else if (enable_gpu_verify_topk && !need_pre_sample_logits && task.type != SERVER_TASK_TYPE_TTS) {
+                if (spec && slot.tree_max_branches > 1) {
+                    common_speculative_set_tree_enabled(spec.get(), true);
+                }
+                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                slot.gpu_topk_smpls.clear();
+                const int32_t gpu_topk = common_sampler_backend_topk(slot.smpl.get());
+                if (gpu_topk > 0) {
+                    auto sparams = llama_sampler_chain_default_params();
+                    sparams.no_perf = true;
+                    slot.gpu_topk_smpls.reserve(slot.tree_max_branches);
+                    bool ok = true;
+                    for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
+                        server_slot::llama_sampler_ptr chain(llama_sampler_chain_init(sparams));
+                        llama_sampler_chain_add(chain.get(), llama_sampler_init_top_k(gpu_topk));
+                        if (!llama_set_sampler(ctx_tgt, slot.id + s, chain.get())) {
+                            ok = false;
+                            break;
+                        }
+                        slot.gpu_topk_smpls.push_back(std::move(chain));
+                    }
+                    if (!ok) {
+                        clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                        slot.gpu_topk_smpls.clear();
+                    }
+                }
             } else {
-                llama_set_sampler(ctx_tgt, slot.id, nullptr);
+                if (spec && slot.tree_max_branches > 1) {
+                    common_speculative_set_tree_enabled(spec.get(), true);
+                }
+                clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+                slot.gpu_topk_smpls.clear();
             }
 
             SLT_TRC(slot, "sampler chain: %s\n", common_sampler_print(slot.smpl.get()).c_str());
@@ -2075,7 +2454,12 @@ private:
                 slot.spec_synth_rng.seed(seed);
             }
         } else {
+            if (spec && slot.tree_max_branches > 1) {
+                common_speculative_set_tree_enabled(spec.get(), true);
+            }
             slot.smpl.reset();
+            clear_seq_samplers(ctx_tgt, slot.id, slot.tree_max_branches);
+            slot.gpu_topk_smpls.clear();
         }
 
         // the per-request limit takes priority over the global one
@@ -2766,7 +3150,8 @@ private:
         //       this is not true for SWA models: https://github.com/ggml-org/llama.cpp/pull/24411#issuecomment-4677983225
         cur.update_pos(slot.prompt.n_tokens() - n_tokens_cur, pos_min, pos_max);
 
-        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
+        common_ckpt_update_stats ckpt_stats;
+        cur.update_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY, ckpt_pool, &ckpt_stats);
         cur.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
         // stash the draft's speculative state with the checkpoint
         common_speculative_get_state(spec.get(), slot.id, cur.data_spec);
@@ -2774,9 +3159,11 @@ private:
         slot.prompt.checkpoints.push_back(std::move(ckpt));
 
         SLT_TRC(slot,
-                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, recycled = %d)\n",
+                "created context checkpoint %d of %d (pos_min = %d, pos_max = %d, n_tokens = %" PRId64 ", size = %.3f MiB, recycled = %d, pinned = %d, pool_hit = %d, staged = %d, tier_upgraded = %d, t_alloc_ms = %.2f, t_d2h_ms = %.2f)\n",
                 (int) slot.prompt.checkpoints.size(), params_base.n_ctx_checkpoints, cur.pos_min,
-                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, (int) was_recycled);
+                cur.pos_max, cur.n_tokens, (float) cur.size() / 1024 / 1024, (int) was_recycled,
+                (int) ckpt_stats.pinned, (int) ckpt_stats.pool_hit, (int) ckpt_stats.staged,
+                (int) ckpt_stats.tier_upgraded, ckpt_stats.t_alloc_ms, ckpt_stats.t_d2h_ms);
     }
 
     // checkpoints are appended to the slot save file, after the llama state payload
@@ -3287,6 +3674,7 @@ private:
 
                     size_t nread = 0;
                     try {
+                        slot->clear_tree_seqs();
                         size_t n_packed = 0;
                         llama_tokens packed;
                         nread = llama_state_seq_load_file(ctx_tgt, filepath.c_str(), slot->id, nullptr, 0, &n_packed);
@@ -3566,6 +3954,10 @@ private:
 
                 metrics_flush_idle();
 
+                if (ckpt_pool) {
+                    ckpt_pool->ensure_standby_pinned();
+                }
+
                 return; // skip further processing
 
             } else {
@@ -3802,6 +4194,7 @@ private:
 
                 SLT_WRN(slot, "slot context shift, n_keep = %d, n_left = %d, n_discard = %d\n", n_keep, n_left, n_discard);
 
+                slot.clear_tree_seqs();
                 slot.mem.seq_rm (slot.id, n_keep            , n_keep + n_discard);
                 slot.mem.seq_add(slot.id, n_keep + n_discard, slot.prompt.tokens.pos_next(), -n_discard);
 
@@ -3867,13 +4260,16 @@ private:
                     // stale candidates: a replay never reads them, a new draft refills them
                     slot.spec_draft_q.clear();
 
-                    if (!slot.spec_draft.empty()) {
+                    if (!slot.spec_draft.empty() || !slot.spec_tree.nodes.empty()) {
                         // we have a previous (partial) draft to reuse
-                        if (use_ckpt_tgt) {
+                        if (use_ckpt_tgt && !slot.spec_draft.empty()) {
                             GGML_ASSERT(!slot.spec_ckpt.empty());
                         }
                     } else {
                         GGML_ASSERT(slot.spec_i_batch.empty());
+                        slot.spec_tree.nodes.clear();
+                        slot.spec_tree.max_branches = 1;
+                        slot.spec_tree.n_dft_steps  = 0;
 
                         slot.spec_ckpt.update_pos(
                                 slot.prompt.n_tokens(),
@@ -3884,20 +4280,36 @@ private:
                             slot.spec_ckpt.update_dft(ctx_dft, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY);
                         }
 
-                        slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        if (common_speculative_needs_prompt(slot.spec)) {
+                            slot.spec_prompt = slot.prompt.tokens.get_text_tokens();
+                        } else {
+                            slot.spec_prompt.clear();
+                        }
 
                         const bool spec_reject = slot.use_spec_rejection();
+                        const bool use_tree_draft = slot.tree_max_branches > 1 && common_speculative_is_tree_enabled(spec.get());
+                        const auto & sp = slot.task->params.sampling;
+                        auto has_sampler = [&](common_sampler_type st) {
+                            return std::find(sp.samplers.begin(), sp.samplers.end(), st) != sp.samplers.end();
+                        };
+                        const int32_t dft_top_k = has_sampler(COMMON_SAMPLER_TYPE_TOP_K) ? sp.top_k : 0;
+                        const float   dft_top_p = has_sampler(COMMON_SAMPLER_TYPE_TOP_P) ? sp.top_p : 1.0f;
+                        const float   dft_min_p = has_sampler(COMMON_SAMPLER_TYPE_MIN_P) ? sp.min_p : 0.0f;
 
                         common_speculative_get_draft_params(spec.get(), slot.id) = {
-                            /* .drafting = */ true,
-                            /* .n_max    = */ n_draft_max,
-                            /* .pos0     = */ slot.prompt.tokens.pos_next(),
-                            /* .id_last  = */ slot.sampled,
-                            /* .prompt   = */ &slot.spec_prompt,
-                            /* .result   = */ &slot.spec_draft,
-                            /* .result_q = */ spec_reject ? &slot.spec_draft_q : nullptr,
-                            /* .temp     = */ slot.task->params.sampling.temp,
-                            /* .seed     = */ slot.task->params.sampling.seed,
+                            /* .drafting    = */ true,
+                            /* .n_max       = */ n_draft_max,
+                            /* .pos0        = */ slot.prompt.tokens.pos_next(),
+                            /* .id_last     = */ slot.sampled,
+                            /* .prompt      = */ &slot.spec_prompt,
+                            /* .result      = */ &slot.spec_draft,
+                            /* .result_q    = */ spec_reject ? &slot.spec_draft_q : nullptr,
+                            /* .temp        = */ sp.temp,
+                            /* .seed        = */ sp.seed,
+                            /* .result_tree = */ use_tree_draft ? &slot.spec_tree : nullptr,
+                            /* .top_k       = */ dft_top_k,
+                            /* .top_p       = */ dft_top_p,
+                            /* .min_p       = */ dft_min_p,
                         };
 
                         drafting.push_back(&slot);
@@ -3918,7 +4330,14 @@ private:
             auto & draft = slot.spec_draft;
             auto & ckpt  = slot.spec_ckpt;
 
-            slot.stats.n_draft_tokens += draft.size();
+            const size_t n_draft_cur = !slot.spec_tree.nodes.empty()
+                ? (slot.spec_tree.nodes.size() - 1)
+                : draft.size();
+            slot.stats.n_draft_tokens += n_draft_cur;
+
+            if (!draft.empty() && slot.tree_max_branches > 1) {
+                slot.clear_tree_seqs();
+            }
 
             // TODO: avoid restoring the draft context and re-evaluating the drafted tokens when not needed [TAG_SPEC_AVOID_DRAFT_REEVAL]
             const bool use_ckpt_dft = ctx_dft_seq_rm_type == COMMON_CONTEXT_SEQ_RM_TYPE_FULL;
@@ -4245,6 +4664,8 @@ private:
 
                                 if (reuse.ckpt) {
                                     const auto & cur = *reuse.ckpt;
+
+                                    slot.clear_tree_seqs();
 
                                     // restore the context checkpoint
                                     if (!cur.load_tgt(ctx_tgt, slot.id, LLAMA_STATE_SEQ_FLAGS_PARTIAL_ONLY) ||
@@ -4847,7 +5268,7 @@ private:
                 return;
             }
 
-            if (slot.can_speculate() && !slot.spec_draft.empty()) {
+            if (slot.can_speculate() && (!slot.spec_draft.empty() || !slot.spec_tree.nodes.empty())) {
                 return; // sample using speculative decoding
             }
 
@@ -4901,7 +5322,145 @@ private:
         // speculative decoding - main model sample and accept
         iterate(slots, [&](server_slot & slot) {
             if (slot.state != SLOT_STATE_GENERATING || !slot.can_speculate() ||
-                    slot.spec_draft.empty() || slot.spec_i_batch.empty()) {
+                    (slot.spec_draft.empty() && slot.spec_tree.nodes.empty()) || slot.spec_i_batch.empty()) {
+                return;
+            }
+
+            if (!slot.spec_tree.nodes.empty()) {
+                const auto & nodes = slot.spec_tree.nodes;
+                const size_t n_nodes = nodes.size();
+                GGML_ASSERT(n_nodes > 1);
+
+                auto spec_i_batch = std::move(slot.spec_i_batch);
+                GGML_ASSERT(spec_i_batch.size() == n_nodes);
+
+                std::vector<std::vector<int32_t>> children(n_nodes);
+                for (size_t u = 1; u < n_nodes; ++u) {
+                    const int32_t p = nodes[u].parent;
+                    GGML_ASSERT(p >= 0 && (size_t) p < u);
+                    children[p].push_back((int32_t) u);
+                }
+
+                std::vector<llama_token> accepted;
+                std::vector<int32_t> accepted_batch_idx;
+                accepted.reserve(n_nodes);
+                accepted_batch_idx.reserve(n_nodes);
+
+                int32_t cur = 0;
+                llama_seq_id win_seq = slot.id;
+                int32_t win_verify_node = 0;
+
+                while (true) {
+                    const int32_t b_idx = spec_i_batch[cur] - off;
+                    const llama_token t = common_sampler_sample(slot.smpl.get(), slot.ctx_tgt, b_idx);
+                    common_sampler_accept(slot.smpl.get(), t, true);
+                    accepted.push_back(t);
+                    accepted_batch_idx.push_back(b_idx);
+
+                    if (llama_vocab_is_eog(vocab, t)) {
+                        break;
+                    }
+
+                    int32_t matched = -1;
+                    for (const int32_t c : children[cur]) {
+                        if (nodes[c].tok == t) {
+                            matched = c;
+                            break;
+                        }
+                    }
+                    if (matched < 0) {
+                        break;
+                    }
+                    cur = matched;
+                    win_seq = slot.id + nodes[cur].primary_seq;
+                    win_verify_node = cur;
+                }
+
+                const size_t n_draft_acc = accepted.size() - 1;
+                const int32_t win_verify_row = spec_i_batch[win_verify_node];
+                const size_t n_prompt_with_root = slot.prompt.tokens.size();
+                const llama_pos pos0 = slot.prompt.tokens.pos_next() - 1;
+                const llama_pos keep_end = pos0 + (llama_pos) n_draft_acc + 1;
+
+                // commit_verify_tree: keep winning path [0, keep_end) and mirror [pos0, keep_end) across branches
+                llama_memory_t mem_tgt = llama_get_memory(slot.ctx_tgt);
+                llama_memory_seq_rm(mem_tgt, win_seq, keep_end, -1);
+                for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
+                    const llama_seq_id seq_s = slot.id + s;
+                    if (seq_s != win_seq) {
+                        llama_memory_seq_rm(mem_tgt, seq_s, pos0, -1);
+                    }
+                }
+                // Compact before seq_cp so win_seq exclusively owns its accepted cells
+                if (n_draft_acc > 0) {
+                    llama_memory_seq_compact_range(mem_tgt, win_seq, pos0, keep_end);
+                }
+                for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
+                    const llama_seq_id seq_s = slot.id + s;
+                    if (seq_s != win_seq) {
+                        llama_memory_seq_cp(mem_tgt, win_seq, seq_s, pos0, keep_end);
+                    }
+                }
+
+                common_speculative_accept_tree(spec.get(), slot.id, win_verify_row);
+
+                if (trace > 0) {
+                    SLT_INF(slot, "accepted %2zu/%2zu tree draft tokens (win_seq=%d)\n",
+                            n_draft_acc, n_nodes - 1, (int) win_seq);
+                }
+
+                slot.stats.update_gen_last();
+                slot.stats.n_draft_accepted    += n_draft_acc;
+                slot.stats.n_draft_verif_steps += 1;
+
+                auto & n_accepted_per_pos = slot.n_accepted_per_pos;
+                if (n_accepted_per_pos.empty()) {
+                    n_accepted_per_pos.resize(common_speculative_n_max(spec.get()), 0);
+                }
+                for (size_t i = 0; i < n_draft_acc && i < n_accepted_per_pos.size(); ++i) {
+                    n_accepted_per_pos[i]++;
+                }
+
+                slot.spec_tree.nodes.clear();
+                slot.spec_tree.max_branches = 1;
+                slot.spec_tree.n_dft_steps  = 0;
+
+                slot.prompt.tokens.insert({ accepted.begin(), accepted.end() - 1 });
+                slot.sampled = accepted.back();
+
+                for (size_t i = 0; i < accepted.size(); ++i) {
+                    completion_token_output result;
+
+                    result.tok          = accepted[i];
+                    result.text_to_send = common_token_to_piece(slot.ctx_tgt, result.tok, accept_special_token(slot, result.tok));
+                    result.prob         = 1.0f;
+
+                    if (slot.task->params.sampling.n_probs > 0 && !slot.task->params.post_sampling_probs) {
+                        populate_token_probs(slot, result, false, params_base.special, accepted_batch_idx[i]);
+                    }
+
+                    slot.stats.n_gen += 1;
+
+                    if (!process_token(result, slot)) {
+                        if (i < n_draft_acc) {
+                            slot.prompt.tokens.keep_first(n_prompt_with_root + i);
+                            const llama_pos trunc_pos = pos0 + (llama_pos) i + 1;
+                            for (int32_t s = 0; s < slot.tree_max_branches; ++s) {
+                                llama_memory_seq_rm(mem_tgt, slot.id + s, trunc_pos, -1);
+                            }
+                        }
+                        slot.print_timings();
+                        send_final_response(slot);
+                        slot.release();
+
+                        return;
+                    }
+                }
+
+                slot.print_timings_tg();
+
+                SLT_DBG(slot, "accepted %d/%d tree draft tokens, new n_tokens = %d\n",
+                        (int) n_draft_acc, (int) (n_nodes - 1), slot.prompt.n_tokens());
                 return;
             }
 
@@ -5132,9 +5691,11 @@ private:
         const int64_t t_now = ggml_time_us();
         for (int i = off; i < off + n_tokens; ++i) {
             const auto & t = batch.tokens[i];
-            auto & slot = slots[t.id_slot];
-            if (t.is_prompt && slot.stats.is_set()) {
-                slot.stats.set_prompt_last(t_now);
+            if (t.is_prompt) {
+                auto & slot = slots[t.id_slot];
+                if (slot.stats.is_set()) {
+                    slot.stats.set_prompt_last(t_now);
+                }
             }
         }
     }

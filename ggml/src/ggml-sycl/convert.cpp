@@ -167,6 +167,42 @@ static void dequantize_row_q4_0_sycl_reorder(const void *vx, dst_t *y, const int
         });
 }
 
+// zero-SLM sg16 kernel: 4 blocks per subgroup, 8 int8 -> half8 stores per lane
+template <int WG_SIZE>
+static void opt_dequant_q8_0_sg16_h8(dpct::queue_ptr stream, const void * vx, sycl::half * y, int64_t k) {
+    static_assert(WG_SIZE % 16 == 0);
+    const int64_t nb32       = k / QK8_0;
+    constexpr int BLK_PER_SG = 4;
+    constexpr int BLK_PER_WG = (WG_SIZE / 16) * BLK_PER_SG;
+    const size_t  n_wg       = ceil_div((size_t) nb32, (size_t) BLK_PER_WG);
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto    sg        = it.get_sub_group();
+            const int     lane      = (int) sg.get_local_linear_id();
+            const int64_t sg_global = (int64_t) it.get_group(0) * (WG_SIZE / 16) + (int64_t) sg.get_group_linear_id();
+            const int64_t ib        = sg_global * BLK_PER_SG + (lane >> 2);
+            if (ib >= nb32) {
+                return;
+            }
+            const int     in_blk = (lane & 3) * 8;
+            const int64_t elem   = ib * QK8_0 + in_blk;
+
+            const int8_t *     qs    = (const int8_t *) vx;
+            const sycl::half * d_ptr = (const sycl::half *) ((const uint8_t *) vx + k);
+            const float        d     = float(d_ptr[ib]);
+
+            const sycl::vec<int8_t, 8> q8 = *reinterpret_cast<const sycl::vec<int8_t, 8> *>(qs + elem);
+            sycl::vec<float, 8>        p;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                p[j] = d * (float) q8[j];
+            }
+            *reinterpret_cast<sycl::vec<sycl::half, 8> *>(y + elem) =
+                p.convert<sycl::half, sycl::rounding_mode::automatic>();
+        });
+}
+
 template <typename dst_t>
 static void dequantize_row_q8_0_sycl_reorder(const void *vx, dst_t *y, const int64_t k,
                                      dpct::queue_ptr stream) {
@@ -177,6 +213,12 @@ static void dequantize_row_q8_0_sycl_reorder(const void *vx, dst_t *y, const int
     // flat range<1>, two pairs (4 elements) per item: no nd_range/group math, one vectorized store.
     // k % QK8_0 == 0 implies k % 4 == 0, so the wide launch covers the row exactly (no tail).
     GGML_ASSERT(k % QK8_0 == 0);
+    if constexpr (std::is_same_v<dst_t, sycl::half> && WARP_SIZE == 16) {
+        if (k > 0 && (reinterpret_cast<uintptr_t>(vx) & 7u) == 0 && (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+            opt_dequant_q8_0_sg16_h8<128>(stream, vx, y, k);
+            return;
+        }
+    }
     stream->parallel_for(sycl::range<1>((size_t) (k / 4)),
         [=](sycl::id<1> idx) {
             dequantize_block_q8_0_reorder_wide(vx, y, k, idx);
@@ -212,14 +254,84 @@ static void dequantize_row_q4_K_sycl(const void *vx, dst_t *y, const int64_t k,
                          [=](sycl::nd_item<1> it) { dequantize_block_q4_K_wide(vx, y, nb, it); });
 }
 
+static inline void get_scale_min_k4_reg(int j, uint32_t s0, uint32_t s1, uint32_t s2, uint8_t & sc, uint8_t & m) {
+    if (j < 4) {
+        sc = (s0 >> (8 * j)) & 63u;
+        m  = (s1 >> (8 * j)) & 63u;
+    } else {
+        const int      k    = j - 4;
+        const uint32_t b_lo = (s2 >> (8 * k)) & 0xFFu;
+        const uint32_t b_sc = (s0 >> (8 * k)) & 0xFFu;
+        const uint32_t b_mn = (s1 >> (8 * k)) & 0xFFu;
+        sc = (uint8_t) ((b_lo & 0xFu) | ((b_sc >> 6) << 4));
+        m  = (uint8_t) ((b_lo >> 4)   | ((b_mn >> 6) << 4));
+    }
+}
+
+// zero-SLM sg16 kernel: 16 lanes per block, two half8 stores per lane
+template <int WG_SIZE>
+static void opt_dequant_q4_K_sg16_h8(dpct::queue_ptr stream, const void * vx, sycl::half * y, int64_t k) {
+    static_assert(WG_SIZE % 16 == 0);
+    const int64_t nb        = k / QK_K;
+    constexpr int SG_PER_WG = WG_SIZE / 16;
+    const size_t  n_wg      = ceil_div((size_t) nb, (size_t) SG_PER_WG);
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto    sg = it.get_sub_group();
+            const int64_t ib = (int64_t) it.get_group(0) * SG_PER_WG + (int64_t) sg.get_group_linear_id();
+            if (ib >= nb) {
+                return;
+            }
+            const int lane = (int) sg.get_local_linear_id();
+            const int il   = lane >> 2;
+            const int ir   = lane & 3;
+
+            const uint8_t *    base = static_cast<const uint8_t *>(vx);
+            const uint32_t *   sc32 = reinterpret_cast<const uint32_t *>(base + (size_t) nb * 128 + (size_t) ib * 12);
+            const uint32_t     s0 = sc32[0], s1 = sc32[1], s2 = sc32[2];
+            const sycl::half2  dm   = *reinterpret_cast<const sycl::half2 *>(base + (size_t) nb * 128 + (size_t) nb * 12 + (size_t) ib * 4);
+            const float        dall = dm.x();
+            const float        dmin = dm.y();
+
+            uint8_t sc, m;
+            get_scale_min_k4_reg(2 * il + 0, s0, s1, s2, sc, m);
+            const float d1 = dall * sc;
+            const float m1 = dmin * m;
+            get_scale_min_k4_reg(2 * il + 1, s0, s1, s2, sc, m);
+            const float d2 = dall * sc;
+            const float m2 = dmin * m;
+
+            const sycl::vec<uint8_t, 8> q8 = *reinterpret_cast<const sycl::vec<uint8_t, 8> *>(base + (size_t) ib * 128 + 32 * il + 8 * ir);
+            sycl::vec<sycl::half, 8>    lo, hi;
+#pragma unroll
+            for (int l = 0; l < 8; ++l) {
+                lo[l] = d1 * (q8[l] & 0xF) - m1;
+                hi[l] = d2 * (q8[l] >> 4)  - m2;
+            }
+            sycl::half * out = y + ib * QK_K + 64 * il + 8 * ir;
+            *reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + 0)  = lo;
+            *reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + 32) = hi;
+        });
+}
+
 template <typename dst_t>
 static void dequantize_row_q4_K_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
-    const size_t  local_size  = 32;
-    const size_t  global_size = nb * local_size;
 
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
 
+    if constexpr (std::is_same_v<dst_t, sycl::half> && WARP_SIZE == 16 && QK_K == 256) {
+        if (nb > 0 && (k % QK_K) == 0 &&
+            (reinterpret_cast<uintptr_t>(vx) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+            opt_dequant_q4_K_sg16_h8<128>(stream, vx, y, k);
+            return;
+        }
+    }
+
+    const size_t  local_size  = 32;
+    const size_t  global_size = nb * local_size;
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<uint8_t, 1> scale_local_acc(sycl::range<1>(12), cgh);
 
@@ -240,11 +352,75 @@ static void dequantize_row_q5_K_sycl(const void *vx, dst_t *y, const int64_t k,
                          [=](sycl::nd_item<1> it) { dequantize_block_q5_K_wide(vx, y, nb, it); });
 }
 
+// zero-SLM sg16 kernel: 16 lanes per block, two half8 stores per lane
+template <int WG_SIZE>
+static void opt_dequant_q5_K_sg16_h8(dpct::queue_ptr stream, const void * vx, sycl::half * y, int64_t k) {
+    static_assert(WG_SIZE % 16 == 0);
+    const int64_t nb        = k / QK_K;
+    constexpr int SG_PER_WG = WG_SIZE / 16;
+    const size_t  n_wg      = ceil_div((size_t) nb, (size_t) SG_PER_WG);
+    stream->parallel_for(
+        sycl::nd_range<1>(sycl::range<1>(n_wg * WG_SIZE), sycl::range<1>(WG_SIZE)),
+        [=](sycl::nd_item<1> it) [[sycl::reqd_sub_group_size(16)]] {
+            const auto    sg = it.get_sub_group();
+            const int64_t ib = (int64_t) it.get_group(0) * SG_PER_WG + (int64_t) sg.get_group_linear_id();
+            if (ib >= nb) {
+                return;
+            }
+            const int lane = (int) sg.get_local_linear_id();
+            const int il   = lane >> 2;
+            const int ir   = lane & 3;
+
+            const uint8_t * base    = static_cast<const uint8_t *>(vx);
+            const size_t    qh_base = (size_t) nb * 128;
+            const size_t    sc_base = qh_base + (size_t) nb * 32;
+            const size_t    dm_base = sc_base + (size_t) nb * 12;
+
+            const uint32_t *  sc32 = reinterpret_cast<const uint32_t *>(base + sc_base + (size_t) ib * 12);
+            const uint32_t    s0 = sc32[0], s1 = sc32[1], s2 = sc32[2];
+            const sycl::half2 dm   = *reinterpret_cast<const sycl::half2 *>(base + dm_base + (size_t) ib * 4);
+            const float       dall = dm.x();
+            const float       dmin = dm.y();
+
+            uint8_t sc, m;
+            get_scale_min_k4_reg(2 * il + 0, s0, s1, s2, sc, m);
+            const float d1 = dall * sc;
+            const float m1 = dmin * m;
+            get_scale_min_k4_reg(2 * il + 1, s0, s1, s2, sc, m);
+            const float d2 = dall * sc;
+            const float m2 = dmin * m;
+
+            const sycl::vec<uint8_t, 8> ql8   = *reinterpret_cast<const sycl::vec<uint8_t, 8> *>(base + (size_t) ib * 128 + 32 * il + 8 * ir);
+            const sycl::vec<uint8_t, 8> qh8   = *reinterpret_cast<const sycl::vec<uint8_t, 8> *>(base + qh_base + (size_t) ib * 32 + 8 * ir);
+            const uint8_t               hm_lo = 1 << (2 * il);
+            const uint8_t               hm_hi = 1 << (2 * il + 1);
+
+            sycl::vec<sycl::half, 8> lo, hi;
+#pragma unroll
+            for (int j = 0; j < 8; ++j) {
+                lo[j] = d1 * ((ql8[j] & 0xF) + (qh8[j] & hm_lo ? 16 : 0)) - m1;
+                hi[j] = d2 * ((ql8[j] >> 4)  + (qh8[j] & hm_hi ? 16 : 0)) - m2;
+            }
+            sycl::half * out = y + ib * QK_K + 64 * il + 8 * ir;
+            *reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + 0)  = lo;
+            *reinterpret_cast<sycl::vec<sycl::half, 8> *>(out + 32) = hi;
+        });
+}
+
 template <typename dst_t>
 static void dequantize_row_q5_K_sycl_reorder(const void * vx, dst_t * y, const int64_t k, dpct::queue_ptr stream) {
     const int64_t nb = k / QK_K;
 
     dpct::has_capability_or_fail(stream->get_device(), { sycl::aspect::fp16 });
+
+    if constexpr (std::is_same_v<dst_t, sycl::half> && WARP_SIZE == 16 && QK_K == 256) {
+        if (nb > 0 && (k % QK_K) == 0 &&
+            (reinterpret_cast<uintptr_t>(vx) & 7u) == 0 &&
+            (reinterpret_cast<uintptr_t>(y) & 15u) == 0) {
+            opt_dequant_q5_K_sg16_h8<128>(stream, vx, y, k);
+            return;
+        }
+    }
 
     stream->submit([&](sycl::handler & cgh) {
         sycl::local_accessor<uint8_t, 1> scale_local_acc(sycl::range<1>(K_SCALE_SIZE), cgh);
@@ -617,6 +793,82 @@ static void dequantize_block_nc_sycl(const void *    vx,
                              dequantize_block_nc<qk, qr, dequantize_kernel>(vx, y, ne00, ne01, ne02, s01, s02, s03);
                          });
 }
+
+static void dequantize_q8_0_nc_sycl(const void *    vx,
+                                    sycl::half *    y,
+                                    const int64_t   ne00,
+                                    const int64_t   ne01,
+                                    const int64_t   ne02,
+                                    const int64_t   ne03,
+                                    const int64_t   s01,
+                                    const int64_t   s02,
+                                    const int64_t   s03,
+                                    dpct::queue_ptr stream) {
+    if (ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne03 <= 0) {
+        return;
+    }
+
+    if ((ne00 % QK8_0) != 0 || ((reinterpret_cast<uintptr_t>(y) & 3) != 0) ||
+        ((reinterpret_cast<uintptr_t>(vx) & 1) != 0) ||
+        static_cast<uint64_t>(ne02) > std::numeric_limits<uint32_t>::max() ||
+        ne01 > INT32_MAX ||
+        static_cast<uint64_t>(ne02) * static_cast<uint64_t>(ne03) > INT32_MAX ||
+        (ne00 / QK8_0) > INT32_MAX) {
+        dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>(vx, y, ne00, ne01, ne02, ne03, s01, s02, s03, stream);
+        return;
+    }
+
+    // each 16-lane subgroup processes up to two Q8_0 blocks to keep two loads in flight
+    const int64_t n_blocks_row = ne00 / QK8_0;
+    const int64_t pairs_row    = (n_blocks_row + 1) / 2;
+    const int64_t wg_pairs     = pairs_row >= 8 ? 8 : (pairs_row >= 4 ? 4 : pairs_row);
+    const size_t  wg_x         = static_cast<size_t>(wg_pairs * 16);
+    const size_t  grid_x       = ceil_div(static_cast<size_t>(pairs_row), static_cast<size_t>(wg_pairs)) * wg_x;
+
+    const bool        has_batch = ne03 > 1;
+    const sycl::uint3 ne02_fd   = has_batch ? init_fastdiv_values(static_cast<uint64_t>(ne02)) : sycl::uint3(0, 0, 1);
+
+    stream->parallel_for(
+        sycl::nd_range<3>(
+            sycl::range<3>(static_cast<size_t>(ne02 * ne03), static_cast<size_t>(ne01), grid_x),
+            sycl::range<3>(1, 1, wg_x)),
+        [=](sycl::nd_item<3> item) [[sycl::reqd_sub_group_size(16)]] {
+            const auto     sg           = item.get_sub_group();
+            const uint32_t lane         = sg.get_local_linear_id();
+            const int64_t  block_in_row = (static_cast<int64_t>(item.get_group(2)) * wg_pairs + static_cast<int64_t>(sg.get_group_linear_id())) * 2;
+            if (block_in_row >= n_blocks_row) {
+                return;
+            }
+
+            const int64_t i01 = static_cast<int64_t>(item.get_group(1));
+            int64_t       i02 = static_cast<int64_t>(item.get_group(0));
+            int64_t       i03 = 0;
+            if (has_batch) {
+                const sycl::uint2 dm = fast_div_modulo(static_cast<uint32_t>(i02), ne02_fd);
+                i03 = static_cast<int64_t>(dm.x());
+                i02 = static_cast<int64_t>(dm.y());
+            }
+
+            const int64_t ib0 = i03 * s03 + i02 * s02 + i01 * s01 + block_in_row;
+            const int64_t iy0 = ((i03 * ne02 + i02) * ne01 + i01) * ne00 + block_in_row * QK8_0 + 2 * static_cast<int64_t>(lane);
+
+            const block_q8_0 * blk0 = static_cast<const block_q8_0 *>(vx) + ib0;
+            const sycl::half   d0   = blk0->d;
+            const uint16_t     q2_0 = reinterpret_cast<const uint16_t *>(blk0->qs)[lane];
+            sycl::half2        v0(static_cast<sycl::half>(static_cast<int8_t>(q2_0 & 0xFF)), static_cast<sycl::half>(static_cast<int8_t>(q2_0 >> 8)));
+            v0 *= sycl::half2(d0, d0);
+            *reinterpret_cast<sycl::half2 *>(y + iy0) = v0;
+
+            if (block_in_row + 1 < n_blocks_row) {
+                const block_q8_0 * blk1 = blk0 + 1;
+                const sycl::half   d1   = blk1->d;
+                const uint16_t     q2_1 = reinterpret_cast<const uint16_t *>(blk1->qs)[lane];
+                sycl::half2        v1(static_cast<sycl::half>(static_cast<int8_t>(q2_1 & 0xFF)), static_cast<sycl::half>(static_cast<int8_t>(q2_1 >> 8)));
+                v1 *= sycl::half2(d1, d1);
+                *reinterpret_cast<sycl::half2 *>(y + iy0 + QK8_0) = v1;
+            }
+        });
+}
 template <typename src_t, typename dst_t>
 static void convert_unary_nc(const void * __restrict__ vx, dst_t * __restrict__ y, const int64_t ne00, const int64_t ne01,
                           const int64_t ne02, const int64_t s01, const int64_t s02, const int64_t s03,
@@ -644,7 +896,97 @@ template <typename src_t, typename dst_t>
 static void convert_unary_nc_sycl(const void * __restrict__ vx, dst_t * __restrict__ y,
                                   const int64_t ne00, const int64_t ne01, const int64_t ne02, const int64_t ne03,
                                   const int64_t s01, const int64_t s02, const int64_t s03, dpct::queue_ptr queue) {
+    if (ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne03 <= 0) {
+        return;
+    }
+
     dpct::has_capability_or_fail(queue->get_device(), { sycl::aspect::fp16 });
+
+    if constexpr (std::is_same_v<src_t, float> && std::is_same_v<dst_t, sycl::half>) {
+        const uintptr_t vx_addr = reinterpret_cast<uintptr_t>(vx);
+        const uintptr_t y_addr  = reinterpret_cast<uintptr_t>(y);
+
+        if (ne01 == 1 && ne02 == 1 && ne03 == 1) {
+            constexpr size_t local_size = SYCL_DEQUANTIZE_BLOCK_SIZE;
+            constexpr size_t max_blocks = static_cast<size_t>(std::numeric_limits<int>::max() / SYCL_DEQUANTIZE_BLOCK_SIZE);
+
+            if (ne00 >= 8 && (vx_addr & 31) == 0 && (y_addr & 15) == 0) {
+                const size_t n_vec      = static_cast<size_t>(ne00 / 8);
+                const size_t tail       = static_cast<size_t>(ne00 % 8);
+                const size_t tail_start = n_vec * 8;
+                const size_t num_blocks = std::min<size_t>(ceil_div(n_vec, local_size), max_blocks);
+                const float * x         = static_cast<const float *>(vx);
+                queue->parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(num_blocks * local_size), sycl::range<1>(local_size)),
+                    [=](sycl::nd_item<1> item) {
+                        const size_t gid    = item.get_global_id(0);
+                        const size_t stride = item.get_global_range(0);
+                        const sycl::vec<float, 8> * xv = reinterpret_cast<const sycl::vec<float, 8> *>(x);
+                        sycl::vec<sycl::half, 8> *  yv = reinterpret_cast<sycl::vec<sycl::half, 8> *>(y);
+                        for (size_t i = gid; i < n_vec; i += stride) {
+                            yv[i] = xv[i].template convert<sycl::half, sycl::rounding_mode::rte>();
+                        }
+                        if (gid < tail) {
+                            y[tail_start + gid] = ggml_sycl_cast<sycl::half>(x[tail_start + gid]);
+                        }
+                    });
+                return;
+            }
+
+            if (ne00 >= 4 && (vx_addr & 15) == 0 && (y_addr & 7) == 0) {
+                const size_t n_vec      = static_cast<size_t>(ne00 / 4);
+                const size_t tail       = static_cast<size_t>(ne00 % 4);
+                const size_t tail_start = n_vec * 4;
+                const size_t num_blocks = std::min<size_t>(ceil_div(n_vec, local_size), max_blocks);
+                const float * x         = static_cast<const float *>(vx);
+                queue->parallel_for(
+                    sycl::nd_range<1>(sycl::range<1>(num_blocks * local_size), sycl::range<1>(local_size)),
+                    [=](sycl::nd_item<1> item) {
+                        const size_t gid    = item.get_global_id(0);
+                        const size_t stride = item.get_global_range(0);
+                        const sycl::float4 * xv = reinterpret_cast<const sycl::float4 *>(x);
+                        sycl::half4 *        yv = reinterpret_cast<sycl::half4 *>(y);
+                        for (size_t i = gid; i < n_vec; i += stride) {
+                            yv[i] = xv[i].template convert<sycl::half, sycl::rounding_mode::rte>();
+                        }
+                        if (gid < tail) {
+                            y[tail_start + gid] = ggml_sycl_cast<sycl::half>(x[tail_start + gid]);
+                        }
+                    });
+                return;
+            }
+        } else if (ne00 >= 4 && (vx_addr & 15) == 0 && (y_addr & 7) == 0 &&
+                   (s01 % 4 == 0) && (s02 % 4 == 0) && (s03 % 4 == 0) && (ne00 % 4 == 0) &&
+                   ne01 <= std::numeric_limits<int>::max() &&
+                   ne02 <= std::numeric_limits<int>::max() / ne03) {
+            const int64_t ne00_vec = ne00 / 4;
+            const int64_t s01_vec  = s01 / 4;
+            const int64_t s02_vec  = s02 / 4;
+            const int64_t s03_vec  = s03 / 4;
+            constexpr size_t local_size   = SYCL_DEQUANTIZE_BLOCK_SIZE;
+            constexpr size_t max_blocks_x = static_cast<size_t>(std::numeric_limits<int>::max() / SYCL_DEQUANTIZE_BLOCK_SIZE);
+            const size_t num_blocks_x     = std::min<size_t>(ceil_div(static_cast<size_t>(ne00_vec), local_size), max_blocks_x);
+            sycl::range<3> global_size(static_cast<size_t>(ne02 * ne03), static_cast<size_t>(ne01), num_blocks_x * local_size);
+            sycl::range<3> workgroup_size(1, 1, local_size);
+            const sycl::float4 * xv = static_cast<const sycl::float4 *>(vx);
+            sycl::half4 *        yv = reinterpret_cast<sycl::half4 *>(y);
+            queue->parallel_for(
+                sycl::nd_range<3>(global_size, workgroup_size),
+                [=](sycl::nd_item<3> item_ct1) {
+                    const int64_t work_group_size = item_ct1.get_local_range(2);
+                    const int64_t global_id       = item_ct1.get_local_id(2) + work_group_size * item_ct1.get_group(2);
+                    const int64_t i01             = item_ct1.get_group(1);
+                    const int64_t i02             = item_ct1.get_group(0) % ne02;
+                    const int64_t i03             = item_ct1.get_group(0) / ne02;
+                    const int64_t ix              = i03 * s03_vec + i02 * s02_vec + i01 * s01_vec;
+                    const int64_t iy              = ((i03 * ne02 + i02) * ne01 + i01) * ne00_vec;
+                    for (int64_t i00 = global_id; i00 < ne00_vec; i00 += work_group_size * item_ct1.get_group_range(2)) {
+                        yv[iy + i00] = xv[ix + i00].template convert<sycl::half, sycl::rounding_mode::rte>();
+                    }
+                });
+            return;
+        }
+    }
 
     sycl::range<3> global_size(ne02 * ne03, ne01, ceil_div(ne00, SYCL_DEQUANTIZE_BLOCK_SIZE));
 
@@ -836,7 +1178,7 @@ to_fp16_nc_sycl_t ggml_get_to_fp16_nc_sycl(ggml_type type) {
         case GGML_TYPE_Q5_1:
             return dequantize_block_nc_sycl<QK5_1, QR5_1, dequantize_q5_1>;
         case GGML_TYPE_Q8_0:
-            return dequantize_block_nc_sycl<QK8_0, QR8_0, dequantize_q8_0>;
+            return dequantize_q8_0_nc_sycl;
         default:
             return nullptr;
     }

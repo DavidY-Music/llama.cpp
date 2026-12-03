@@ -2086,6 +2086,29 @@ static void ggml_sycl_mul_mat_vec_q_xmx_run(bool            short_rows,
     }
 }
 
+template <template <bool> class UpTraits, template <bool> class GateTraits>
+static void ggml_sycl_mul_mat_vec_q_xmx_run_mixed(bool            short_rows,
+                                                  const void *    vx,
+                                                  const void *    vgate,
+                                                  const char *    vy,
+                                                  float *         dst,
+                                                  int             ne00,
+                                                  int64_t         nrows,
+                                                  int64_t         ncols_dst,
+                                                  int             stride_y_bytes,
+                                                  int             ldd,
+                                                  int             glu_op,
+                                                  dpct::queue_ptr stream) {
+    namespace esimd = ggml_sycl_esimd;
+    if (short_rows) {
+        esimd::xmx_mul_mat_ncols<UpTraits<true>, true, GateTraits<true>>(
+            vx, vgate, vy, dst, ne00, nrows, ncols_dst, stride_y_bytes, ldd, glu_op, stream);
+    } else {
+        esimd::xmx_mul_mat_ncols<UpTraits<false>, true, GateTraits<false>>(
+            vx, vgate, vy, dst, ne00, nrows, ncols_dst, stride_y_bytes, ldd, glu_op, stream);
+    }
+}
+
 static bool ggml_sycl_mul_mat_vec_q_xmx_type(ggml_type       type,
                                              bool            short_rows,
                                              const void *    vx,
@@ -2165,7 +2188,8 @@ static bool ggml_sycl_mul_mat_vec_q_xmx(int                 device,
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 
 bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
-                                     enum ggml_type   src0_type,
+                                     enum ggml_type   up_type,
+                                     enum ggml_type   gate_type,
                                      enum ggml_glu_op glu_op,
                                      const void *     vx,
                                      const void *     vgate,
@@ -2178,13 +2202,15 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
                                      int              stride_col_dst,
                                      dpct::queue_ptr  stream) {
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
-    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(src0_type)) {
+    if (!ggml_sycl_xmx_enabled(device) || !ggml_sycl_xmx_supports_type(up_type) ||
+        !ggml_sycl_xmx_supports_type(gate_type)) {
         return false;
     }
     if (glu_op != GGML_GLU_OP_SWIGLU && glu_op != GGML_GLU_OP_GEGLU) {
         return false;
     }
-    if (ncols_dst < ggml_sycl_xmx_min_cols(src0_type) || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
+    const int min_cols = std::max(ggml_sycl_xmx_min_cols(up_type), ggml_sycl_xmx_min_cols(gate_type));
+    if (ncols_dst < min_cols || ncols_dst > g_ggml_sycl_xmx_glu_max_cols) {
         return false;
     }
     if (!ggml_sycl_esimd::xmx_supported(vx, ncols) || !ggml_sycl_esimd::xmx_supported(vgate, ncols) ||
@@ -2196,11 +2222,26 @@ bool ggml_sycl_mul_mat_vec_q_glu_xmx(int              device,
     if (short_rows && ncols_dst > 8) {
         return false;
     }
-    return ggml_sycl_mul_mat_vec_q_xmx_type(src0_type, short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows,
-                                            ncols_dst, stride_col_y_bytes, stride_col_dst, (int) glu_op, stream);
+    if (up_type == gate_type) {
+        return ggml_sycl_mul_mat_vec_q_xmx_type(up_type, short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows,
+                                                ncols_dst, stride_col_y_bytes, stride_col_dst, (int) glu_op, stream);
+    }
+    if (up_type == GGML_TYPE_Q4_K && gate_type == GGML_TYPE_Q6_K) {
+        ggml_sycl_mul_mat_vec_q_xmx_run_mixed<ggml_sycl_esimd::xmx_traits_q4_k, ggml_sycl_esimd::xmx_traits_q6_k>(
+            short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
+            stride_col_dst, (int) glu_op, stream);
+        return true;
+    }
+    if (up_type == GGML_TYPE_Q6_K && gate_type == GGML_TYPE_Q4_K) {
+        ggml_sycl_mul_mat_vec_q_xmx_run_mixed<ggml_sycl_esimd::xmx_traits_q6_k, ggml_sycl_esimd::xmx_traits_q4_k>(
+            short_rows, vx, vgate, (const char *) vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
+            stride_col_dst, (int) glu_op, stream);
+        return true;
+    }
+    return false;
 #else
-    GGML_UNUSED_VARS(device, src0_type, glu_op, vx, vgate, vy, dst, ncols, nrows, ncols_dst, stride_col_y_bytes,
-                     stride_col_dst, stream);
+    GGML_UNUSED_VARS(device, up_type, gate_type, glu_op, vx, vgate, vy, dst, ncols, nrows, ncols_dst,
+                     stride_col_y_bytes, stride_col_dst, stream);
     return false;
 #endif // GGML_SYCL_MMVQ_HAS_XMX
 }

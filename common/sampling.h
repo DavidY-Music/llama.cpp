@@ -56,6 +56,9 @@ void common_perf_print(const struct llama_context * ctx, const struct common_sam
 // get the underlying llama_sampler_chain
 struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl);
 
+// returns positive k when GPU batched top-k pre-filter is lossless before CPU tail sampling, else 0
+int32_t common_sampler_backend_topk(const struct common_sampler * gsmpl);
+
 // extended sampling implementation:
 //
 // - set logits

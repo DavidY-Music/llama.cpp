@@ -172,6 +172,9 @@ extern "C" {
 
         // (optional) sort/optimize the nodes in the graph
         void                      (*graph_optimize)    (ggml_backend_t backend, struct ggml_cgraph * cgraph, struct ggml_backend_graph_optimize_params * params);
+
+        // (optional) register an unmaterialized GGML_TENSOR_FLAG_CAUSAL_BR or GGML_TENSOR_FLAG_SWA_BR F16 mask without host copy
+        bool (*register_causal_br_input)(ggml_backend_t backend, struct ggml_tensor * tensor);
     };
 
     struct ggml_backend {

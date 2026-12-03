@@ -4,6 +4,7 @@
 #include "llama.h"
 #include "speculative.h"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <string>
@@ -294,6 +295,175 @@ static void test(void) {
     argv = {"binary_name", "--spec-draft-n-max", "123"};
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_SPECULATIVE));
     assert(params.speculative.draft.n_max == 123);
+    assert(params.speculative.draft_n_max_explicit == true);
+
+    {
+        // defaults on common_params
+        common_params def_params;
+        assert(def_params.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_BEST_FIRST);
+        assert(def_params.speculative.tree_max_branches == 3);
+        assert(def_params.speculative.tree_verify_max == 8);
+        assert(std::abs(def_params.speculative.tree_p_min - 0.12f) < 1e-6f);
+        assert(def_params.speculative.draft.n_max == 3);
+        assert(def_params.speculative.draft.p_min == 0.0f);
+        assert(def_params.speculative.draft_n_max_explicit == false);
+        assert(def_params.n_seq_max_override == 0);
+
+        def_params.n_parallel = 1;
+        assert(common_context_params_to_llama(def_params).n_seq_max == 1);
+        def_params.n_seq_max_override = 3;
+        assert(common_context_params_to_llama(def_params).n_seq_max == 3);
+
+        // valid --spec-tree-strategy values and aliases
+        struct tree_strategy_case {
+            const char * arg;
+            enum common_speculative_tree_strategy expected;
+        };
+        const tree_strategy_case strategy_cases[] = {
+            {"none",             COMMON_SPECULATIVE_TREE_NONE},
+            {"linear",           COMMON_SPECULATIVE_TREE_NONE},
+            {"tree2_root",       COMMON_SPECULATIVE_TREE_ADAPT_ROOT},
+            {"tree2",            COMMON_SPECULATIVE_TREE_ADAPT_ROOT},
+            {"tree2_any",        COMMON_SPECULATIVE_TREE_ADAPT_ANY},
+            {"tree3_best_first", COMMON_SPECULATIVE_TREE_BEST_FIRST},
+            {"tree3",            COMMON_SPECULATIVE_TREE_BEST_FIRST},
+        };
+        for (const auto & tc : strategy_cases) {
+            common_params tree_params;
+            argv = {"binary_name", "--spec-tree-strategy", tc.arg};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
+            assert(tree_params.speculative.tree_strategy == tc.expected);
+        }
+
+        for (int b = 1; b <= 3; ++b) {
+            common_params tree_params;
+            argv = {"binary_name", "--spec-tree-branches", std::to_string(b)};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
+            assert(tree_params.speculative.tree_max_branches == b);
+        }
+
+        for (int v = 2; v <= 8; ++v) {
+            common_params tree_params;
+            argv = {"binary_name", "--spec-tree-verify-max", std::to_string(v)};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
+            assert(tree_params.speculative.tree_verify_max == v);
+        }
+
+        const std::pair<const char *, float> p_min_cases[] = {
+            {"0.0",  0.0f},
+            {"0.25", 0.25f},
+            {"1.0",  1.0f},
+        };
+        for (const auto & tc : p_min_cases) {
+            common_params tree_params;
+            argv = {"binary_name", "--spec-tree-p-min", tc.first};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), tree_params, LLAMA_EXAMPLE_SERVER));
+            assert(std::abs(tree_params.speculative.tree_p_min - tc.second) < 1e-6f);
+        }
+
+        {
+            common_params draft_params;
+            argv = {"binary_name", "--spec-draft-n-max", "5"};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), draft_params, LLAMA_EXAMPLE_SERVER));
+            assert(draft_params.speculative.draft.n_max == 5);
+            assert(draft_params.speculative.draft_n_max_explicit == true);
+        }
+
+        // interaction with --spec-type draft-simple / none and --parallel 2
+        {
+            common_params p_simple;
+            argv = {"binary_name", "--spec-type", "draft-simple", "--spec-tree-strategy", "tree3", "--spec-tree-branches", "3", "--parallel", "2"};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_simple, LLAMA_EXAMPLE_SERVER));
+            assert(p_simple.n_parallel == 2);
+            assert(p_simple.speculative.types == std::vector<enum common_speculative_type>({COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_DRAFT_SIMPLE}));
+            assert(common_speculative_n_max(&p_simple.speculative) == 3);
+            const auto dft_simple = common_base_params_to_speculative(p_simple);
+            assert(dft_simple.n_parallel == 2);
+            assert(dft_simple.n_seq_max_override == 0);
+            assert(dft_simple.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_NONE);
+            assert(dft_simple.n_outputs_max == 2);
+            assert(dft_simple.n_outputs_max_per_seq == 1);
+
+            common_params p_none;
+            argv = {"binary_name", "--spec-type", "none", "--spec-tree-strategy", "tree3", "--parallel", "1"};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_none, LLAMA_EXAMPLE_SERVER));
+            assert(p_none.speculative.types == std::vector<enum common_speculative_type>({COMMON_SPECULATIVE_TYPE_NONE, COMMON_SPECULATIVE_TYPE_NONE}));
+            assert(common_speculative_n_max(&p_none.speculative) == 0);
+
+            common_params p_mtp_par2;
+            argv = {"binary_name", "--spec-type", "draft-mtp", "--spec-tree-strategy", "tree3", "--parallel", "2"};
+            assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), p_mtp_par2, LLAMA_EXAMPLE_SERVER));
+            const auto dft_par2 = common_base_params_to_speculative(p_mtp_par2);
+            assert(dft_par2.n_parallel == 2);
+            assert(dft_par2.n_outputs_max == 2);
+            assert(dft_par2.n_outputs_max_per_seq == 1);
+        }
+
+        // invalid --spec-tree-* values
+        const std::pair<const char *, const char *> invalid_cases[] = {
+            {"--spec-tree-strategy",   "unknown"},
+            {"--spec-tree-strategy",   "tree4"},
+            {"--spec-tree-strategy",   ""},
+            {"--spec-tree-branches",   "0"},
+            {"--spec-tree-branches",   "4"},
+            {"--spec-tree-branches",   "-1"},
+            {"--spec-tree-branches",   "abc"},
+            {"--spec-tree-verify-max", "1"},
+            {"--spec-tree-verify-max", "9"},
+            {"--spec-tree-verify-max", "abc"},
+            {"--spec-tree-p-min",      "-0.1"},
+            {"--spec-tree-p-min",      "1.1"},
+            {"--spec-tree-p-min",      "nan"},
+            {"--spec-tree-p-min",      "inf"},
+            {"--spec-tree-p-min",      "-inf"},
+            {"--spec-tree-p-min",      "0.5abc"},
+            {"--spec-tree-p-min",      ""},
+        };
+        for (const auto & tc : invalid_cases) {
+            common_params bad_params;
+            argv = {"binary_name", tc.first, tc.second};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bad_params, LLAMA_EXAMPLE_SERVER));
+        }
+
+        // direct handler check for std::invalid_argument
+        {
+            common_params bad_params;
+            auto ctx_arg = common_params_parser_init(bad_params, LLAMA_EXAMPLE_SERVER);
+            auto check_throws = [&](const char * flag, const char * val) {
+                bool found = false;
+                for (const auto & opt : ctx_arg.options) {
+                    const auto args = opt.get_args();
+                    if (std::find(args.begin(), args.end(), flag) != args.end()) {
+                        found = true;
+                        bool threw = false;
+                        try {
+                            if (opt.handler_string) {
+                                opt.handler_string(bad_params, val);
+                            } else if (opt.handler_int) {
+                                opt.handler_int(bad_params, std::stoi(val));
+                            } else {
+                                assert(false);
+                            }
+                        } catch (const std::invalid_argument &) {
+                            threw = true;
+                        }
+                        assert(threw);
+                        break;
+                    }
+                }
+                assert(found);
+            };
+            check_throws("--spec-tree-strategy", "unknown");
+            check_throws("--spec-tree-branches", "0");
+            check_throws("--spec-tree-branches", "4");
+            check_throws("--spec-tree-verify-max", "1");
+            check_throws("--spec-tree-verify-max", "9");
+            check_throws("--spec-tree-p-min", "-0.1");
+            check_throws("--spec-tree-p-min", "1.1");
+            check_throws("--spec-tree-p-min", "nan");
+            check_throws("--spec-tree-p-min", "0.5abc");
+        }
+    }
 
     {
         common_params synth_params;
@@ -429,6 +599,47 @@ static void test(void) {
     assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), params, LLAMA_EXAMPLE_COMMON));
     assert(params.model.path == "overwritten.gguf");
     assert(params.cpuparams.n_threads == 1010);
+
+    // LLAMA_ARG_SPEC_TREE_* environment variables (valid + invalid, cleaned up afterward)
+    {
+        setenv("LLAMA_ARG_SPEC_TREE_STRATEGY", "tree2_any", true);
+        setenv("LLAMA_ARG_SPEC_TREE_BRANCHES", "2", true);
+        setenv("LLAMA_ARG_SPEC_TREE_VERIFY_MAX", "6", true);
+        setenv("LLAMA_ARG_SPEC_TREE_P_MIN", "0.25", true);
+        common_params env_tree;
+        argv = {"binary_name"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), env_tree, LLAMA_EXAMPLE_SERVER));
+        assert(env_tree.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_ADAPT_ANY);
+        assert(env_tree.speculative.tree_max_branches == 2);
+        assert(env_tree.speculative.tree_verify_max == 6);
+        assert(std::abs(env_tree.speculative.tree_p_min - 0.25f) < 1e-6f);
+
+        // CLI overrides env var
+        argv = {"binary_name", "--spec-tree-strategy", "linear", "--spec-tree-branches", "1"};
+        assert(true == common_params_parse(argv.size(), list_str_to_char(argv).data(), env_tree, LLAMA_EXAMPLE_SERVER));
+        assert(env_tree.speculative.tree_strategy == COMMON_SPECULATIVE_TREE_NONE);
+        assert(env_tree.speculative.tree_max_branches == 1);
+
+        unsetenv("LLAMA_ARG_SPEC_TREE_STRATEGY");
+        unsetenv("LLAMA_ARG_SPEC_TREE_BRANCHES");
+        unsetenv("LLAMA_ARG_SPEC_TREE_VERIFY_MAX");
+        unsetenv("LLAMA_ARG_SPEC_TREE_P_MIN");
+
+        // invalid env var values fail parsing
+        const std::pair<const char *, const char *> bad_tree_envs[] = {
+            {"LLAMA_ARG_SPEC_TREE_STRATEGY",   "bogus"},
+            {"LLAMA_ARG_SPEC_TREE_BRANCHES",   "4"},
+            {"LLAMA_ARG_SPEC_TREE_VERIFY_MAX", "9"},
+            {"LLAMA_ARG_SPEC_TREE_P_MIN",      "1.5"},
+        };
+        for (const auto & tc : bad_tree_envs) {
+            setenv(tc.first, tc.second, true);
+            common_params bad_env;
+            argv = {"binary_name"};
+            assert(false == common_params_parse(argv.size(), list_str_to_char(argv).data(), bad_env, LLAMA_EXAMPLE_SERVER));
+            unsetenv(tc.first);
+        }
+    }
 #endif // _WIN32
 
     printf("test-arg-parser: test download functions\n\n");

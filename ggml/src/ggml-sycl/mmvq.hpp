@@ -80,12 +80,13 @@ bool ggml_sycl_mul_mat_vec_q_glu_reorder(
     dpct::queue_ptr    stream);
 
 
-// Fused dense-FFN GEMV on the XMX engines for reordered weights of one type, up * act(gate) for up to
-// GGML_SYCL_XMX_GLU_MAX_COLS (at most) activation columns. Returns false if it does not apply, the caller falls back.
+// Fused dense-FFN GEMV on the XMX engines for reordered weights (same type or supported mixed pair),
+// computing up * act(gate) for up to GGML_SYCL_XMX_GLU_MAX_COLS activation columns. Returns false if unhandled.
 // vy: src1 quantized with quantize_and_reorder_q8_1_soa.
 bool ggml_sycl_mul_mat_vec_q_glu_xmx(
     int                device,
-    enum ggml_type     src0_type,
+    enum ggml_type     up_type,
+    enum ggml_type     gate_type,
     enum ggml_glu_op   glu_op,
     const void *       vx,                   // up weights
     const void *       vgate,                // gate weights

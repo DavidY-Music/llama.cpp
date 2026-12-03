@@ -829,6 +829,16 @@ extern "C" {
                  llama_pos p1,
                        int d);
 
+    // Compacts cells exclusively owned by the specified sequence in positions [p0, p1)
+    // p0 < 0 : [0,  p1)
+    // p1 < 0 : [p0, inf)
+    // Returns false if compaction is unsupported or fails
+    LLAMA_API bool llama_memory_seq_compact_range(
+            llama_memory_t mem,
+              llama_seq_id seq_id,
+                 llama_pos p0,
+                 llama_pos p1);
+
     // Returns the smallest position present in the memory for the specified sequence
     // This is typically non-zero only for SWA caches
     // Note that all positions in the range [pos_min, pos_max] are guaranteed to be present in the memory
@@ -1081,6 +1091,10 @@ extern "C" {
     // All entries of a batch have a state row, or none.
     LLAMA_API bool llama_batch_ext_set_embd_state_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
 
+    // Write the nextn state of entry idx to row `row` of the h_nextn device buffer of the context set with llama_set_ctx_state_dst().
+    // All entries of a batch have a state out row, or none.
+    LLAMA_API bool llama_batch_ext_set_embd_state_out_row(struct llama_batch_ext * batch, int32_t idx, int32_t row);
+
     // Set if output embeddings should be available for the token at index idx in the batch
     // Note: for now, this is equivalent to setting the output logits
     LLAMA_API bool llama_batch_ext_set_output_embd(
@@ -1212,7 +1226,7 @@ extern "C" {
     // (needs a DFlash/DSpark decoder context whose ctx_other has a layer input device buffer).
     LLAMA_API bool llama_supports_embd_row(const struct llama_context * ctx);
 
-    // Write the unmasked h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
+    // Write the h_nextn rows (see llama_set_embeddings_nextn) of each decode to a device buffer
     // [n_embd_out, n_batch + n_seq_max] instead of host memory: row r < n_batch is the token at batch index r of the last decode,
     // row n_batch + s is free for the caller, e.g. for seq s (see llama_set_embeddings_nextn_rows()).
     // Returns false if the buffer cannot be used, the rows are then extracted to host memory.
@@ -1225,6 +1239,17 @@ extern "C" {
     // Read the state rows of batches (see llama_batch_ext_set_embd_state_row()) from the h_nextn device buffer of ctx_src.
     // Returns whether decode accepts batches with state rows.
     LLAMA_API bool llama_set_ctx_state_src(struct llama_context * ctx, struct llama_context * ctx_src);
+
+    // Write the nextn state rows of batches (see llama_batch_ext_set_embd_state_out_row()) to the h_nextn device buffer of ctx_dst.
+    // Returns whether decode accepts batches with state out rows.
+    LLAMA_API bool llama_set_ctx_state_dst(struct llama_context * ctx, struct llama_context * ctx_dst);
+
+    // Monotonic counter incremented each time ctx writes batch rows into its h_nextn device buffer in decode().
+    LLAMA_API uint64_t llama_get_h_nextn_dev_gen(const struct llama_context * ctx);
+
+    // Scratch sink row index in ctx_state_src / ctx_state_dst's h_nextn device buffer, or -1 if unsupported.
+    LLAMA_API int32_t llama_get_ctx_state_sink_row(const struct llama_context * ctx);
+    LLAMA_API int32_t llama_get_ctx_state_out_sink_row(const struct llama_context * ctx);
 
     // The paired context (llama_context_params::ctx_other), e.g. the target context of a draft context; may be nullptr
     LLAMA_API struct llama_context * llama_get_ctx_other(struct llama_context * ctx);

@@ -4,14 +4,17 @@
 #include "json.h"
 #include "llama-cpp.h"
 #include "log.h"
+#include "speculative.h"
 
 #include "../src/llama-ext.h"
 
+#include <algorithm>
 #include <array>
 #include <cassert>
-#include <stdexcept>
 #include <cinttypes>
+#include <map>
 #include <set>
+#include <stdexcept>
 #include <string>
 #include <vector>
 
@@ -1225,4 +1228,199 @@ void common_fit_print(
     printf("%zu ", dmd.back().mb.context/1024/1024);
     printf("%zu ", dmd.back().mb.compute/1024/1024);
     printf("\n");
+}
+
+bool common_check_tree_mtp_vram_headroom(
+        const common_params & params_base,
+        int32_t req_branches,
+        size_t safety_margin_bytes,
+        std::string & out_reason) {
+    out_reason.clear();
+
+    if (req_branches <= 1) {
+        return true;
+    }
+
+    if (params_base.model.path.empty()) {
+        out_reason = "no target model path configured";
+        return false;
+    }
+
+    try {
+        const ggml_log_level log_level = params_base.verbosity >= LOG_LEVEL_DEBUG ? GGML_LOG_LEVEL_DEBUG : GGML_LOG_LEVEL_ERROR;
+        common_fit_log_scope log_scope(log_level);
+
+        auto ensure_tbo_buffer = [](common_params & p) {
+            const size_t ntbo = llama_max_tensor_buft_overrides();
+            if (p.tensor_buft_overrides.size() < ntbo) {
+                p.tensor_buft_overrides.resize(ntbo, {nullptr, nullptr});
+            }
+        };
+
+        // resolve achievable linear (n_gpu_layers, n_ctx) first so tree mode never degrades them
+        common_params params_lin = params_base;
+        params_lin.n_seq_max_override = 0;
+        ensure_tbo_buffer(params_lin);
+
+        llama_model_params mparams_lin = common_model_params_to_llama(params_lin);
+        llama_context_params cparams_lin = common_context_params_to_llama(params_lin);
+        common_fit_apply(params_lin, mparams_lin, cparams_lin);
+
+        common_params params_tree = params_lin;
+        params_tree.n_seq_max_override = req_branches;
+        params_tree.kv_unified = true;
+        params_tree.swa_full = params_base.swa_full;
+
+        llama_model_params mparams_tree = mparams_lin;
+        mparams_tree.tensor_split = params_tree.tensor_split;
+        if (mparams_lin.tensor_buft_overrides != nullptr) {
+            mparams_tree.tensor_buft_overrides = params_tree.tensor_buft_overrides.data();
+        }
+        mparams_tree.no_alloc = true;
+        mparams_tree.load_mode = LLAMA_LOAD_MODE_NONE;
+
+        llama_context_params cparams_tree = common_context_params_to_llama(params_tree);
+        cparams_tree.n_ctx = cparams_lin.n_ctx;
+
+        llama_model_ptr model_tgt(common_model_load(params_tree.model.get_paths(), mparams_tree));
+        if (!model_tgt) {
+            out_reason = "failed to load target model for VRAM headroom check";
+            return false;
+        }
+
+        llama_context_ptr ctx_tgt(llama_init_from_model(model_tgt.get(), cparams_tree));
+        if (!ctx_tgt) {
+            out_reason = "failed to create target context for VRAM headroom check";
+            return false;
+        }
+
+        const bool has_draft = params_tree.speculative.has_dft();
+        const bool spec_mtp = std::find(
+            params_tree.speculative.types.begin(),
+            params_tree.speculative.types.end(),
+            COMMON_SPECULATIVE_TYPE_DRAFT_MTP) != params_tree.speculative.types.end();
+
+        // keep ctx_tgt alive as ctx_other so shared-KV draft models measure compute/weights without double-counting KV
+        llama_model_ptr model_dft;
+        llama_context_ptr ctx_dft;
+
+        if (has_draft || (spec_mtp && llama_model_n_layer_nextn(model_tgt.get()) > 0)) {
+            common_params params_dft = common_base_params_to_speculative(params_tree);
+            params_dft.n_seq_max_override = 0;
+
+            llama_model_params mparams_dft = common_model_params_to_llama(params_dft);
+            mparams_dft.no_alloc = true;
+            mparams_dft.load_mode = LLAMA_LOAD_MODE_NONE;
+
+            llama_context_params cparams_dft = common_context_params_to_llama(params_dft);
+            if (spec_mtp) {
+                cparams_dft.ctx_type = LLAMA_CONTEXT_TYPE_MTP;
+            }
+            cparams_dft.n_rs_seq = 0;
+            cparams_dft.n_ctx = llama_n_ctx(ctx_tgt.get());
+            cparams_dft.ctx_other = ctx_tgt.get();
+
+            llama_model * m_dft = model_tgt.get();
+            if (has_draft) {
+                model_dft.reset(common_model_load(params_dft.model.get_paths(), mparams_dft));
+                if (!model_dft) {
+                    out_reason = "failed to load draft model for VRAM headroom check";
+                    return false;
+                }
+                m_dft = model_dft.get();
+            }
+
+            ctx_dft.reset(llama_init_from_model(m_dft, cparams_dft));
+            if (!ctx_dft) {
+                out_reason = "failed to create draft context for VRAM headroom check";
+                return false;
+            }
+        }
+
+        std::vector<ggml_backend_dev_t> gpu_devs;
+        std::map<ggml_backend_dev_t, size_t> dev_used;
+
+        auto add_gpu_dev = [&](ggml_backend_dev_t dev) {
+            if (!dev) {
+                return;
+            }
+            const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+            if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                return;
+            }
+            if (std::find(gpu_devs.begin(), gpu_devs.end(), dev) == gpu_devs.end()) {
+                gpu_devs.push_back(dev);
+            }
+        };
+
+        for (int i = 0; i < llama_model_n_devices(model_tgt.get()); ++i) {
+            add_gpu_dev(llama_model_get_device(model_tgt.get(), i));
+        }
+        if (model_dft) {
+            for (int i = 0; i < llama_model_n_devices(model_dft.get()); ++i) {
+                add_gpu_dev(llama_model_get_device(model_dft.get(), i));
+            }
+        }
+
+        auto accum_breakdown = [&](const llama_context * ctx, bool count_model) {
+            if (!ctx) {
+                return;
+            }
+            for (const auto & [buft, mb] : llama_get_memory_breakdown(ctx)) {
+                if (ggml_backend_buft_is_host(buft)) {
+                    continue;
+                }
+                ggml_backend_dev_t dev = ggml_backend_buft_get_device(buft);
+                if (!dev) {
+                    continue;
+                }
+                const enum ggml_backend_dev_type type = ggml_backend_dev_type(dev);
+                if (type != GGML_BACKEND_DEVICE_TYPE_GPU && type != GGML_BACKEND_DEVICE_TYPE_IGPU) {
+                    continue;
+                }
+                add_gpu_dev(dev);
+                dev_used[dev] += (count_model ? mb.model : 0) + mb.context + mb.compute;
+            }
+        };
+
+        accum_breakdown(ctx_tgt.get(), true);
+        accum_breakdown(ctx_dft.get(), has_draft);
+
+        if (gpu_devs.empty()) {
+            return true;
+        }
+
+        for (ggml_backend_dev_t dev : gpu_devs) {
+            size_t free  = 0;
+            size_t total = 0;
+            ggml_backend_dev_memory(dev, &free, &total);
+            if (free == 0 && total == 0) {
+                continue;
+            }
+
+            size_t fit_margin = 0;
+            if (params_base.fit_params) {
+                for (size_t id = 0; id < ggml_backend_dev_count(); ++id) {
+                    if (ggml_backend_dev_get(id) == dev && id < params_base.fit_params_target.size()) {
+                        fit_margin = std::max(fit_margin, params_base.fit_params_target[id]);
+                    }
+                }
+            }
+
+            const size_t used = dev_used[dev];
+            const size_t req_margin = std::max(fit_margin, safety_margin_bytes);
+            if (used > free || (free - used) < req_margin) {
+                constexpr double MiB = 1024.0 * 1024.0;
+                out_reason = string_format(
+                    "insufficient VRAM on %s for tree MTP (used=%.2f MiB, margin=%.2f MiB, free=%.2f MiB)",
+                    ggml_backend_dev_name(dev), used / MiB, req_margin / MiB, free / MiB);
+                return false;
+            }
+        }
+
+        return true;
+    } catch (const std::exception & e) {
+        out_reason = std::string("VRAM headroom check failed: ") + e.what();
+        return false;
+    }
 }

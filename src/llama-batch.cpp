@@ -59,9 +59,10 @@ bool llama_batch_allocr::init(
     int32_t n_embd_only = 0;
     int32_t n_both      = 0;
 
-    const bool has_state     = batch_inp.tokens[0].has_state;
-    const bool has_row       = batch_inp.tokens[0].embd_row >= 0;
-    const bool has_state_row = batch_inp.tokens[0].state_row >= 0;
+    const bool has_state         = batch_inp.tokens[0].has_state;
+    const bool has_row           = batch_inp.tokens[0].embd_row >= 0;
+    const bool has_state_row     = batch_inp.tokens[0].state_row >= 0;
+    const bool has_state_out_row = batch_inp.tokens[0].state_out_row >= 0;
 
     if (has_state && has_state_row) {
         LLAMA_LOG_ERROR("%s: the entries have a state embedding and a state row\n", __func__);
@@ -95,6 +96,11 @@ bool llama_batch_allocr::init(
 
         if ((batch_inp.tokens[i].state_row >= 0) != has_state_row) {
             LLAMA_LOG_ERROR("%s: all entries in the batch must have the same state row presence\n", __func__);
+            return false;
+        }
+
+        if ((batch_inp.tokens[i].state_out_row >= 0) != has_state_out_row) {
+            LLAMA_LOG_ERROR("%s: all entries in the batch must have the same state out row presence\n", __func__);
             return false;
         }
 
@@ -172,6 +178,13 @@ bool llama_batch_allocr::init(
         state_row_vec.resize(n_tok);
         for (int32_t i = 0; i < n_tok; ++i) {
             state_row_vec[i] = batch_inp.tokens[i].state_row;
+        }
+    }
+
+    if (has_state_out_row) {
+        state_out_row_vec.resize(n_tok);
+        for (int32_t i = 0; i < n_tok; ++i) {
+            state_out_row_vec[i] = batch_inp.tokens[i].state_out_row;
         }
     }
 
@@ -886,6 +899,7 @@ void llama_batch_allocr::clear() {
     state_vec   .clear();
     embd_row_vec.clear();
     state_row_vec.clear();
+    state_out_row_vec.clear();
     seq_id_data .clear();
     pos         .clear();
     n_seq_id    .clear();
@@ -932,6 +946,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     const bool has_state = !state_vec.empty();
     const bool has_row   = !embd_row_vec.empty();
     const bool has_srow  = !state_row_vec.empty();
+    const bool has_srow_out = !state_out_row_vec.empty();
 
     const int64_t n_embd_all  = use_embd  ? (int64_t) n_tokens*n_embd       : 0;
     const int64_t n_state_all = has_state ? (int64_t) n_tokens*n_embd_state : 0;
@@ -942,6 +957,7 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
     udata->embd_state.resize(n_state_all);
     udata->embd_row  .resize(has_row ? n_tokens : 0);
     udata->embd_state_row.resize(has_srow ? n_tokens : 0);
+    udata->embd_state_out_row.resize(has_srow_out ? n_tokens : 0);
     udata->pos       .resize(n_pos_all);
     udata->n_seq_id  .resize(n_tokens);
     udata->seq_id    .resize(n_tokens);
@@ -980,6 +996,10 @@ llama_ubatch llama_batch_allocr::ubatch_add(const std::vector<int32_t> & idxs, u
 
         if (has_srow) {
             udata->embd_state_row[i] = state_row_vec[idxs[i]];
+        }
+
+        if (has_srow_out) {
+            udata->embd_state_out_row[i] = state_out_row_vec[idxs[i]];
         }
 
         for (size_t j = 0; j < (size_t)n_pos_per_embd; ++j) {
@@ -1412,6 +1432,23 @@ bool llama_batch_ext::set_token_state_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool llama_batch_ext::set_token_state_out_row(int32_t idx, int32_t row) {
+    if (idx < 0 || idx >= (int32_t) tokens.size() || row < 0) {
+        return false;
+    }
+
+    token & t = tokens[idx];
+
+    if (t.state_out_row >= 0) {
+        LLAMA_LOG_ERROR("%s: entry %d already has a state out row\n", __func__, idx);
+        return false;
+    }
+
+    t.state_out_row = row;
+
+    return true;
+}
+
 bool llama_batch_ext::set_token_pos(int32_t idx, const llama_pos * pos_in) {
     if (idx < 0 || idx >= (int32_t) tokens.size()) {
         return false;
@@ -1523,6 +1560,10 @@ bool llama_batch_ext_set_embd_state(llama_batch_ext * batch, int32_t idx, llama_
 
 bool llama_batch_ext_set_embd_state_row(llama_batch_ext * batch, int32_t idx, int32_t row) {
     return batch->set_token_state_row(idx, row);
+}
+
+bool llama_batch_ext_set_embd_state_out_row(llama_batch_ext * batch, int32_t idx, int32_t row) {
+    return batch->set_token_state_out_row(idx, row);
 }
 
 bool llama_batch_ext_set_output_embd(llama_batch_ext * batch, int32_t idx, bool value) {

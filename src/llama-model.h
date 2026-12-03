@@ -1034,6 +1034,7 @@ struct llama_model {
 
     ggml_backend_dev_t dev_layer(int il) const;
     ggml_backend_dev_t dev_output() const;
+    struct ggml_tensor * device_tok_embd() const;
 
     ggml_backend_buffer_type_t select_buft(int il) const;
 

@@ -196,7 +196,11 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
     }
 
     // important: do not normalize weights for raw embeddings input (i.e. encoded image emdeddings)
-    inpL = build_inp_embd(model.tok_embd, sqrtf(n_embd));
+    ggml_tensor * tok_embd_inp = model.tok_embd;
+    if (!model.per_layer_tok_embd && (!loras || loras->empty()) && (!hdmd || hdmd->inv.empty())) {
+        tok_embd_inp = model.device_tok_embd();
+    }
+    inpL = build_inp_embd(tok_embd_inp, sqrtf(n_embd));
     cb(inpL, "inp_scaled", -1);
 
     // inp_pos - contains the positions
@@ -331,14 +335,13 @@ llama_model_gemma4::graph::graph(const llm_graph_params & params) :
             Vcur = ggml_reshape_3d(ctx0, Vcur, n_embd_head, n_head_kv, n_tokens);
 
             Kcur = build_norm(Kcur, model.layers[il].attn_k_norm, nullptr, LLM_NORM_RMS, il);
-            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
-
             cb(Kcur, "Kcur_normed", il);
-            cb(Vcur, "Vcur_normed", il);
 
             Kcur = build_rope(Kcur, inp_pos, il);
-
             cb(Kcur, "Kcur_pos", il);
+
+            Vcur = ggml_rms_norm(ctx0, Vcur, hparams.f_norm_rms_eps);
+            cb(Vcur, "Vcur_normed", il);
 
             cur = build_attn(inp_attn, model.layers[il].wo,
                     nullptr, Qcur, Kcur, Vcur, nullptr, nullptr, nullptr,
@@ -643,13 +646,72 @@ void llm_graph_input_gemma4_prune::set_input(const llama_ubatch * ubatch) {
 
         GGML_ASSERT(full->buffer && ggml_backend_buffer_is_host(full->buffer));
         const size_t row_bytes = full->ne[0] * ggml_element_size(full);
-        const auto * src = static_cast<const uint8_t *>(full->data);
         std::vector<uint8_t> packed(take.size() * row_bytes);
 
-        for (size_t j = 0; j < take.size(); ++j) {
-            memcpy(packed.data() + j * row_bytes,
-                        src + take[j] * row_bytes,
-                        row_bytes);
+        if (ggml_is_causal_br(full)) {
+            GGML_ASSERT(full->type == GGML_TYPE_F16 &&
+                        full->ne[2] == 1 &&
+                        full->ne[3] == 1 &&
+                        ggml_is_contiguous(full) &&
+                        full->nb[0] == sizeof(uint16_t));
+
+            const int64_t seq   = full->ne[0];
+            const int64_t q     = full->ne[1];
+            const int64_t u     = ggml_get_causal_br_n_kv(full);
+            GGML_ASSERT(u >= q && u <= seq);
+            const int64_t shift = u - q;
+            auto * dst = reinterpret_cast<uint16_t *>(packed.data());
+
+            for (size_t j = 0; j < take.size(); ++j) {
+                const int64_t r = take[j];
+                GGML_ASSERT(r >= 0 && r < q);
+                const int64_t raw_keep = shift + r + 1;
+                const int64_t n_keep   = (raw_keep < 0) ? 0 : ((raw_keep < u) ? raw_keep : u);
+                uint16_t * row = dst + j * size_t(seq);
+                if (n_keep > 0) {
+                    memset(row, 0, size_t(n_keep) * sizeof(uint16_t));
+                }
+                for (int64_t c = n_keep; c < seq; ++c) {
+                    row[c] = 0xFC00;
+                }
+            }
+        } else if (ggml_is_swa_br(full)) {
+            GGML_ASSERT(full->type == GGML_TYPE_F16 &&
+                        full->ne[2] == 1 &&
+                        full->ne[3] == 1 &&
+                        ggml_is_contiguous(full) &&
+                        full->nb[0] == sizeof(uint16_t));
+
+            const int64_t seq = full->ne[0];
+            const int64_t q   = full->ne[1];
+            int64_t n_act = 0, n_swa = 0, ring_head = 0, q_shift = 0;
+            ggml_get_swa_br_params(full, &n_act, &n_swa, &ring_head, &q_shift);
+            auto * dst = reinterpret_cast<uint16_t *>(packed.data());
+
+            for (size_t j = 0; j < take.size(); ++j) {
+                const int64_t r = take[j];
+                GGML_ASSERT(r >= 0 && r < q);
+                const int64_t t_hi_raw = q_shift + r;
+                const int64_t t_hi     = t_hi_raw < n_act - 1 ? t_hi_raw : n_act - 1;
+                const int64_t t_lo_raw = q_shift + r - (n_swa - 1);
+                const int64_t t_lo     = t_lo_raw > 0 ? t_lo_raw : 0;
+                uint16_t * row = dst + j * size_t(seq);
+                std::fill(row, row + seq, uint16_t(0xFC00));
+                for (int64_t t = t_lo; t <= t_hi; ++t) {
+                    int64_t col = ring_head + t;
+                    if (col >= seq) {
+                        col -= seq;
+                    }
+                    row[col] = 0x0000;
+                }
+            }
+        } else {
+            const auto * src = static_cast<const uint8_t *>(full->data);
+            for (size_t j = 0; j < take.size(); ++j) {
+                memcpy(packed.data() + j * row_bytes,
+                            src + take[j] * row_bytes,
+                            row_bytes);
+            }
         }
 
         ggml_backend_tensor_set(out, packed.data(), 0, packed.size());

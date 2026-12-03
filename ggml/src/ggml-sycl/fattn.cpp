@@ -21,6 +21,7 @@
 #include "fattn-onednn.hpp"
 #include "fattn-sparse.hpp"
 #include "fattn-dpas.hpp"
+#include "fattn-dpas-prefill.hpp"
 
 #define FATTN_VEC_CASE(D, type_K, type_V)                                                                        \
     {                                                                                                            \
@@ -96,12 +97,13 @@ static void ggml_sycl_flash_attn_ext_vec(ggml_backend_sycl_context & ctx, ggml_t
 
 // Best FlashAttention kernel for a specific GPU:
 enum best_fattn_kernel {
-    BEST_FATTN_KERNEL_NONE     =   0,
-    BEST_FATTN_KERNEL_VEC      = 100,
-    BEST_FATTN_KERNEL_DPAS     = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
-    BEST_FATTN_KERNEL_ONEDNN   = 150, // oneDNN SDPA: native F16 (PR #25222)
-    BEST_FATTN_KERNEL_TILE     = 200,
-    BEST_FATTN_KERNEL_MKL      = 300,
+    BEST_FATTN_KERNEL_NONE         =   0,
+    BEST_FATTN_KERNEL_VEC          = 100,
+    BEST_FATTN_KERNEL_DPAS         = 120, // q4_0 / q8_0 K/V decode on Xe2 XMX
+    BEST_FATTN_KERNEL_ONEDNN       = 150, // oneDNN SDPA: native F16 (PR #25222)
+    BEST_FATTN_KERNEL_DPAS_PREFILL = 160, // q8_0 K/V prefill on Xe2 ESIMD DPAS
+    BEST_FATTN_KERNEL_TILE         = 200,
+    BEST_FATTN_KERNEL_MKL          = 300,
 };
 
 
@@ -132,6 +134,15 @@ static best_fattn_kernel ggml_sycl_get_best_fattn_kernel(const int device, const
     // The GQA-optimized TILE variant handles a trailing partial chunk (out-of-bounds
     // checked iteration), so n_kv no longer needs to be a multiple of FATTN_KQ_STRIDE.
     bool gqa_opt_applies = gqa_ratio >= 2 && mask && max_bias == 0.0f;
+
+    // ESIMD DPAS prefill on Xe2: reads q8_0 KV directly without F16 staging.
+    // D=256 beats oneDNN across prefill; D=512 is used for short tails or when oneDNN is unavailable.
+    if (Q->ne[1] >= 32 && ggml_sycl_flash_attn_ext_dpas_prefill_supported(device, dst) &&
+        (K->ne[0] == 256 ||
+         (K->ne[0] == 512 && (Q->ne[1] <= 137 || !ggml_sycl_flash_attn_ext_onednn_supported(dst) ||
+                              ggml_sycl_flash_attn_ext_onednn_failed(device))))) {
+        return BEST_FATTN_KERNEL_DPAS_PREFILL;
+    }
 
     // XMX-accelerated path: oneDNN SDPA (native F16 and dequant+non-F16).
     // ONEDNN requires min 32 query tokens — short-circuit decode to avoid
@@ -332,10 +343,11 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         int Dk = (int)K_dbg->ne[0];
         const char * kname = "TILE";
         best_fattn_kernel k = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
-        if (k == BEST_FATTN_KERNEL_MKL)  kname = "MKL";
-        if (k == BEST_FATTN_KERNEL_ONEDNN)  kname = "ONEDNN";
-        if (k == BEST_FATTN_KERNEL_VEC)  kname = "VEC";
-        if (k == BEST_FATTN_KERNEL_DPAS) kname = "DPAS";
+        if (k == BEST_FATTN_KERNEL_MKL)          kname = "MKL";
+        if (k == BEST_FATTN_KERNEL_ONEDNN)       kname = "ONEDNN";
+        if (k == BEST_FATTN_KERNEL_DPAS_PREFILL) kname = "DPAS_PREFILL";
+        if (k == BEST_FATTN_KERNEL_VEC)          kname = "VEC";
+        if (k == BEST_FATTN_KERNEL_DPAS)         kname = "DPAS";
         int64_t delta = 0;
         if (Dk == 256) {
             delta = cur_nkv - last_nkv_d256;
@@ -371,6 +383,9 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
         case BEST_FATTN_KERNEL_DPAS:
             ggml_sycl_flash_attn_ext_dpas(ctx, dst);
             break;
+        case BEST_FATTN_KERNEL_DPAS_PREFILL:
+            ggml_sycl_flash_attn_ext_dpas_prefill(ctx, dst);
+            break;
         case BEST_FATTN_KERNEL_MKL:
             ggml_sycl_flash_attn_ext_mkl(ctx, dst);
             break;
@@ -395,6 +410,7 @@ void ggml_sycl_flash_attn_ext(ggml_backend_sycl_context & ctx, ggml_tensor * dst
             const char * kname = "???";
             best_fattn_kernel kb = ggml_sycl_get_best_fattn_kernel(ctx.device, dst);
             if (kb == BEST_FATTN_KERNEL_ONEDNN) kname = "ONEDNN";
+            if (kb == BEST_FATTN_KERNEL_DPAS_PREFILL) kname = "DPAS_PREFILL";
             if (kb == BEST_FATTN_KERNEL_MKL) kname = "MKL";
             if (kb == BEST_FATTN_KERNEL_TILE) kname = "TILE";
             if (kb == BEST_FATTN_KERNEL_VEC) kname = "VEC";
@@ -430,6 +446,58 @@ bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst) {
     return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_ONEDNN;
 }
 
+bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask(int device, const ggml_tensor * dst) {
+    if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[3] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * mask = dst->src[3];
+    const best_fattn_kernel fk = ggml_sycl_get_best_fattn_kernel(device, dst);
+    if (fk == BEST_FATTN_KERNEL_DPAS_PREFILL) {
+        return (ggml_is_causal_br(mask) && !ggml_get_causal_br_uniform(mask)) ||
+               (ggml_is_swa_br(mask) && !ggml_get_swa_br_uniform(mask));
+    }
+    if (fk == BEST_FATTN_KERNEL_ONEDNN) {
+        return ggml_is_causal_br(mask) && !ggml_get_causal_br_uniform(mask);
+    }
+    if (fk == BEST_FATTN_KERNEL_DPAS) {
+        const bool is_cbr     = ggml_is_causal_br(mask);
+        const bool is_sbr     = ggml_is_swa_br(mask);
+        const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : (is_sbr ? ggml_get_swa_br_uniform(mask) : false);
+        return dst->src[0] != nullptr && dst->src[1] != nullptr &&
+               (dst->src[0]->ne[1] == 1 || is_uniform) &&
+               mask->ne[0] == dst->src[1]->ne[1] &&
+               (mask->ne[1] == 1 || (is_uniform && mask->ne[1] >= dst->src[0]->ne[1])) &&
+               mask->ne[2] == 1 && mask->ne[3] == 1 &&
+               ggml_get_op_params_i32(dst, 4) <= 0 &&
+               (is_cbr || is_sbr);
+    }
+    return false;
+}
+
+bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask_graph_safe(int device, const ggml_tensor * dst) {
+    if (dst == nullptr || dst->op != GGML_OP_FLASH_ATTN_EXT || dst->src[0] == nullptr ||
+        dst->src[1] == nullptr || dst->src[3] == nullptr) {
+        return false;
+    }
+    const ggml_tensor * Q    = dst->src[0];
+    const ggml_tensor * K    = dst->src[1];
+    const ggml_tensor * mask = dst->src[3];
+    const bool is_cbr = ggml_is_causal_br(mask);
+    const bool is_sbr = ggml_is_swa_br(mask);
+    if (!is_cbr && !is_sbr) {
+        return false;
+    }
+    const bool is_uniform = is_cbr ? ggml_get_causal_br_uniform(mask) : ggml_get_swa_br_uniform(mask);
+    if ((Q->ne[1] != 1 && !is_uniform) || ggml_get_op_params_i32(dst, 4) > 0 ||
+        mask->ne[0] != K->ne[1] || (mask->ne[1] != 1 && !is_uniform) || mask->ne[1] < Q->ne[1] ||
+        mask->ne[2] != 1 || mask->ne[3] != 1 ||
+        ggml_nbytes(mask) < 4 * sizeof(int32_t)) {
+        return false;
+    }
+    return ggml_sycl_get_best_fattn_kernel(device, dst) == BEST_FATTN_KERNEL_DPAS &&
+           ggml_sycl_fattn_onednn_has_br_meta(device, mask);
+}
+
 static uintptr_t ggml_sycl_fattn_reserve_halves(ggml_sycl_fattn_extra & extra, size_t n_halves) {
     if (n_halves == 0) {
         return 0;
@@ -453,6 +521,10 @@ ggml_sycl_fattn_extra ggml_sycl_fattn_get_extra(const ggml_tensor * dst) {
     const ggml_tensor * K = dst->src[1];
     const ggml_tensor * V = dst->src[2];
     if (!Q || !K || !V) {
+        return extra;
+    }
+
+    if (ggml_sycl_get_best_fattn_kernel(ggml_sycl_get_device(), dst) == BEST_FATTN_KERNEL_DPAS_PREFILL) {
         return extra;
     }
 

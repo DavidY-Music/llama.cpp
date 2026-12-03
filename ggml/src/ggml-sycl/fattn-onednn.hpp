@@ -19,4 +19,13 @@ bool ggml_sycl_fattn_onednn_binds_kv(const ggml_tensor * K, const ggml_tensor * 
 // execute the cached SDPA partition, write the f32 dst. Falls back to the TILE kernel on any failure.
 void ggml_sycl_flash_attn_ext_onednn(ggml_backend_sycl_context & ctx, ggml_tensor * dst);
 
+// Track causal/SWA bottom-right F16 masks per device so kernels can skip reading the 2D mask buffer,
+// and materialize them lazily on device if a fallback kernel needs the 2D buffer.
+bool ggml_sycl_fattn_onednn_register_causal_br(int device, const ggml_tensor * tensor, dpct::queue_ptr stream = nullptr);
+bool ggml_sycl_fattn_onednn_has_br_meta(int device, const ggml_tensor * mask);
+void ggml_sycl_fattn_onednn_ensure_mask_materialized(int device, ggml_tensor * mask, dpct::queue_ptr stream);
+void ggml_sycl_fattn_onednn_on_set_tensor(int device, const ggml_tensor * tensor, const void * host_data, size_t offset, size_t size);
+void ggml_sycl_fattn_onednn_invalidate_range(int device, const void * ptr, size_t nbytes);
+void ggml_sycl_fattn_onednn_clear_masks(int device);
+
 #endif // GGML_SYCL_FATTN_ONEDNN_HPP

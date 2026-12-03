@@ -2862,6 +2862,40 @@ ggml_backend_dev_t llama_model::dev_output() const {
     return pimpl->dev_output.dev;
 }
 
+struct ggml_tensor * llama_model::device_tok_embd() const {
+    if (output == nullptr || tok_embd == nullptr || output == tok_embd) {
+        return tok_embd;
+    }
+    // only reuse output when it was duplicated from token_embd.weight
+    if (strcmp(output->name, tok_embd->name) != 0 ||
+        output->type != tok_embd->type ||
+        !ggml_are_same_shape(output, tok_embd)) {
+        return tok_embd;
+    }
+    if (output->buffer == nullptr || ggml_backend_buffer_is_host(output->buffer)) {
+        return tok_embd;
+    }
+    ggml_backend_dev_t dev_out = ggml_backend_buft_get_device(ggml_backend_buffer_get_type(output->buffer));
+    if (dev_out == nullptr) {
+        return tok_embd;
+    }
+    ggml_init_params init_params = {
+        /*.mem_size   =*/ ggml_tensor_overhead() * 4,
+        /*.mem_buffer =*/ NULL,
+        /*.no_alloc   =*/ true,
+    };
+    ggml_context_ptr ctx { ggml_init(init_params) };
+    if (!ctx) {
+        return tok_embd;
+    }
+    ggml_tensor * idx = ggml_new_tensor_1d(ctx.get(), GGML_TYPE_I32, 1);
+    ggml_tensor * op  = ggml_get_rows(ctx.get(), output, idx);
+    if (!ggml_backend_dev_supports_op(dev_out, op)) {
+        return tok_embd;
+    }
+    return output;
+}
+
 template<typename F>
 static bool buft_supported(ggml_backend_buffer_type_t buft, ggml_backend_dev_t dev, F & fn) {
     ggml_init_params params = {

@@ -8198,6 +8198,259 @@ void ggml_set_input(struct ggml_tensor * tensor) {
     tensor->flags |= GGML_TENSOR_FLAG_INPUT;
 }
 
+void ggml_set_causal_br(struct ggml_tensor * tensor, bool value) {
+    if (tensor == NULL) {
+        return;
+    }
+    if (value) {
+        GGML_ASSERT(tensor->op == GGML_OP_NONE);
+        tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
+        tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+        tensor->op_params[0] = (tensor->ne[0] > 0 && tensor->ne[0] <= INT32_MAX) ? (int32_t) tensor->ne[0] : 0;
+        tensor->op_params[1] = 0;
+        tensor->op_params[2] = 0;
+        tensor->op_params[3] = 0;
+        tensor->op_params[4] = 0;
+    } else {
+        tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
+        if (tensor->op == GGML_OP_NONE && !(tensor->flags & GGML_TENSOR_FLAG_SWA_BR)) {
+            tensor->op_params[0] = 0;
+            tensor->op_params[1] = 0;
+            tensor->op_params[2] = 0;
+            tensor->op_params[3] = 0;
+            tensor->op_params[4] = 0;
+        }
+    }
+}
+
+bool ggml_is_causal_br(const struct ggml_tensor * tensor) {
+    return tensor != NULL && (tensor->flags & GGML_TENSOR_FLAG_CAUSAL_BR) != 0;
+}
+
+void ggml_set_causal_br_n_kv(struct ggml_tensor * tensor, int64_t n_kv_used) {
+    if (tensor == NULL) {
+        return;
+    }
+    if (n_kv_used <= 0) {
+        ggml_set_causal_br(tensor, false);
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(n_kv_used >= tensor->ne[1] && n_kv_used <= tensor->ne[0] && n_kv_used <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+    tensor->op_params[0] = (int32_t) n_kv_used;
+    tensor->op_params[1] = 0;
+    tensor->op_params[2] = 0;
+    tensor->op_params[3] = 0;
+    tensor->op_params[4] = 0;
+}
+
+void ggml_set_causal_br_n_kv_uniform(struct ggml_tensor * tensor, int64_t n_kv_used) {
+    if (tensor == NULL) {
+        return;
+    }
+    if (n_kv_used <= 0) {
+        ggml_set_causal_br(tensor, false);
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(tensor->ne[1] >= 1 && n_kv_used >= 1 && n_kv_used <= tensor->ne[0] && n_kv_used <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_CAUSAL_BR;
+    tensor->op_params[0] = (int32_t) n_kv_used;
+    tensor->op_params[1] = 1;
+    tensor->op_params[2] = 0;
+    tensor->op_params[3] = 0;
+    tensor->op_params[4] = 0;
+}
+
+int64_t ggml_get_causal_br_n_kv(const struct ggml_tensor * tensor) {
+    if (!ggml_is_causal_br(tensor)) {
+        return 0;
+    }
+    const int32_t stored = (tensor->op == GGML_OP_NONE) ? tensor->op_params[0] : 0;
+    if (stored > 0 && (int64_t) stored <= tensor->ne[0]) {
+        return (int64_t) stored;
+    }
+    return tensor->ne[0];
+}
+
+bool ggml_get_causal_br_uniform(const struct ggml_tensor * tensor) {
+    if (!ggml_is_causal_br(tensor) || tensor->op != GGML_OP_NONE) {
+        return false;
+    }
+    return tensor->op_params[1] != 0;
+}
+
+void ggml_materialize_causal_br_f16_host(struct ggml_tensor * tensor) {
+    if (tensor == NULL || !ggml_is_causal_br(tensor)) {
+        return;
+    }
+
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16 &&
+                tensor->data != NULL &&
+                tensor->ne[2] == 1 &&
+                tensor->ne[3] == 1 &&
+                ggml_is_contiguous(tensor) &&
+                tensor->nb[0] == sizeof(uint16_t));
+
+    const int64_t seq     = tensor->ne[0];
+    const int64_t q       = tensor->ne[1];
+    const int64_t u       = ggml_get_causal_br_n_kv(tensor);
+    const bool    uniform = ggml_get_causal_br_uniform(tensor);
+    GGML_ASSERT(uniform ? (u >= 1 && u <= seq) : (u >= q && u <= seq));
+    const int64_t shift = u - q;
+    uint16_t * dst = (uint16_t *) tensor->data;
+
+    for (int64_t r = 0; r < q; ++r) {
+        const int64_t raw_keep = uniform ? u : (shift + r + 1);
+        const int64_t n_keep   = (raw_keep < 0) ? 0 : ((raw_keep < u) ? raw_keep : u);
+        uint16_t * row = dst + r * seq;
+        if (n_keep > 0) {
+            memset(row, 0, (size_t) n_keep * sizeof(uint16_t));
+        }
+        for (int64_t c = n_keep; c < seq; ++c) {
+            row[c] = 0xFC00;
+        }
+    }
+
+    ggml_set_causal_br(tensor, false);
+}
+
+void ggml_set_swa_br(struct ggml_tensor * tensor, bool value) {
+    if (tensor == NULL) {
+        return;
+    }
+    if (value) {
+        GGML_ASSERT(tensor->op == GGML_OP_NONE);
+        tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
+        tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+        tensor->op_params[4] = 0;
+    } else {
+        tensor->flags &= ~GGML_TENSOR_FLAG_SWA_BR;
+        if (tensor->op == GGML_OP_NONE && !(tensor->flags & GGML_TENSOR_FLAG_CAUSAL_BR)) {
+            tensor->op_params[0] = 0;
+            tensor->op_params[1] = 0;
+            tensor->op_params[2] = 0;
+            tensor->op_params[3] = 0;
+            tensor->op_params[4] = 0;
+        }
+    }
+}
+
+bool ggml_is_swa_br(const struct ggml_tensor * tensor) {
+    return tensor != NULL && (tensor->flags & GGML_TENSOR_FLAG_SWA_BR) != 0;
+}
+
+void ggml_set_swa_br_params(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift) {
+    if (tensor == NULL) {
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(n_kv_act >= 1 && n_kv_act <= tensor->ne[0] && n_kv_act <= INT32_MAX);
+    GGML_ASSERT(n_swa > 0 && n_swa <= INT32_MAX);
+    GGML_ASSERT(ring_head >= 0 && ring_head < tensor->ne[0] && ring_head <= INT32_MAX);
+    GGML_ASSERT(q_shift >= 0 && q_shift <= n_kv_act && q_shift <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+    tensor->op_params[0] = (int32_t) n_kv_act;
+    tensor->op_params[1] = (int32_t) n_swa;
+    tensor->op_params[2] = (int32_t) ring_head;
+    tensor->op_params[3] = (int32_t) q_shift;
+    tensor->op_params[4] = 0;
+}
+
+void ggml_set_swa_br_params_uniform(struct ggml_tensor * tensor, int64_t n_kv_act, int64_t n_swa, int64_t ring_head, int64_t q_shift) {
+    if (tensor == NULL) {
+        return;
+    }
+    if (n_kv_act <= 0) {
+        ggml_set_swa_br(tensor, false);
+        return;
+    }
+    GGML_ASSERT(tensor->op == GGML_OP_NONE);
+    GGML_ASSERT(tensor->ne[1] >= 1 && n_kv_act <= tensor->ne[0] && n_kv_act <= INT32_MAX);
+    GGML_ASSERT(n_swa > 0 && n_swa <= INT32_MAX);
+    GGML_ASSERT(ring_head >= 0 && ring_head < tensor->ne[0] && ring_head <= INT32_MAX);
+    GGML_ASSERT(q_shift >= 0 && q_shift - (n_swa - 1) < n_kv_act && q_shift <= INT32_MAX);
+    tensor->flags &= ~GGML_TENSOR_FLAG_CAUSAL_BR;
+    tensor->flags |= GGML_TENSOR_FLAG_SWA_BR;
+    tensor->op_params[0] = (int32_t) n_kv_act;
+    tensor->op_params[1] = (int32_t) n_swa;
+    tensor->op_params[2] = (int32_t) ring_head;
+    tensor->op_params[3] = (int32_t) q_shift;
+    tensor->op_params[4] = 1;
+}
+
+void ggml_get_swa_br_params(const struct ggml_tensor * tensor, int64_t * n_kv_act, int64_t * n_swa, int64_t * ring_head, int64_t * q_shift) {
+    if (!ggml_is_swa_br(tensor)) {
+        if (n_kv_act  != NULL) { *n_kv_act  = 0; }
+        if (n_swa     != NULL) { *n_swa     = 0; }
+        if (ring_head != NULL) { *ring_head = 0; }
+        if (q_shift   != NULL) { *q_shift   = 0; }
+        return;
+    }
+    const bool valid_op = (tensor->op == GGML_OP_NONE);
+    if (n_kv_act  != NULL) { *n_kv_act  = valid_op ? (int64_t) tensor->op_params[0] : 0; }
+    if (n_swa     != NULL) { *n_swa     = valid_op ? (int64_t) tensor->op_params[1] : 0; }
+    if (ring_head != NULL) { *ring_head = valid_op ? (int64_t) tensor->op_params[2] : 0; }
+    if (q_shift   != NULL) { *q_shift   = valid_op ? (int64_t) tensor->op_params[3] : 0; }
+}
+
+bool ggml_get_swa_br_uniform(const struct ggml_tensor * tensor) {
+    if (!ggml_is_swa_br(tensor) || tensor->op != GGML_OP_NONE) {
+        return false;
+    }
+    return tensor->op_params[4] != 0;
+}
+
+void ggml_materialize_swa_br_f16_host(struct ggml_tensor * tensor) {
+    if (tensor == NULL || !ggml_is_swa_br(tensor)) {
+        return;
+    }
+
+    GGML_ASSERT(tensor->type == GGML_TYPE_F16 &&
+                tensor->data != NULL &&
+                tensor->ne[2] == 1 &&
+                tensor->ne[3] == 1 &&
+                ggml_is_contiguous(tensor) &&
+                tensor->nb[0] == sizeof(uint16_t));
+
+    const int64_t seq     = tensor->ne[0];
+    const int64_t q       = tensor->ne[1];
+    const bool    uniform = ggml_get_swa_br_uniform(tensor);
+    int64_t n_kv_act  = 0;
+    int64_t n_swa     = 0;
+    int64_t ring_head = 0;
+    int64_t q_shift   = 0;
+    ggml_get_swa_br_params(tensor, &n_kv_act, &n_swa, &ring_head, &q_shift);
+
+    GGML_ASSERT(n_kv_act >= 1 && n_kv_act <= seq);
+    GGML_ASSERT(n_swa > 0);
+    GGML_ASSERT(ring_head >= 0 && ring_head < seq);
+    GGML_ASSERT(uniform ? (q_shift >= 0 && q_shift - (n_swa - 1) < n_kv_act) : (q_shift >= 0 && q_shift <= n_kv_act));
+
+    uint16_t * dst = (uint16_t *) tensor->data;
+    const int64_t total = seq * q;
+    for (int64_t i = 0; i < total; ++i) {
+        dst[i] = 0xFC00;
+    }
+
+    for (int64_t c = 0; c < q; ++c) {
+        const int64_t q_pos  = uniform ? q_shift : (q_shift + c);
+        const int64_t raw_lo = q_pos - (n_swa - 1);
+        const int64_t t_lo   = raw_lo > 0 ? raw_lo : 0;
+        const int64_t t_hi   = (n_kv_act - 1) < q_pos ? (n_kv_act - 1) : q_pos;
+        uint16_t * row = dst + c * seq;
+        for (int64_t t = t_lo; t <= t_hi; ++t) {
+            row[(ring_head + t) % seq] = 0x0000;
+        }
+    }
+
+    ggml_set_swa_br(tensor, false);
+}
+
 void ggml_set_output(struct ggml_tensor * tensor) {
     for (struct ggml_tensor * cur = tensor; cur != NULL; cur = cur->view_src) {
         cur->flags |= GGML_TENSOR_FLAG_OUTPUT;

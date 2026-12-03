@@ -108,3 +108,11 @@ common_device_memory_data_vec common_get_device_memory_data(
                            uint32_t & hp_n_ctx_train,
                            uint32_t & hp_n_expert,
                      ggml_log_level   log_level);
+
+// Check whether tree MTP (with req_branches sequences and unified KV) fits on all GPU devices
+// without degrading linear n_gpu_layers or n_ctx and while preserving safety_margin_bytes headroom.
+bool common_check_tree_mtp_vram_headroom(
+        const common_params & params_base,
+        int32_t               req_branches,
+        size_t                safety_margin_bytes,
+        std::string         & out_reason);

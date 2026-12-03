@@ -1610,7 +1610,20 @@ common_context_seq_rm_type common_context_can_seq_rm(llama_context * ctx) {
     {
         common_batch batch = common_batch_get_one(ctx, tmp);
         std::vector<float> zeros;
-        common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        const int32_t state_sink_row     = llama_get_ctx_state_sink_row(ctx);
+        const int32_t state_out_sink_row = llama_get_ctx_state_out_sink_row(ctx);
+        if (state_sink_row >= 0) {
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                batch.set_embd_state_row(i, state_sink_row);
+            }
+        } else {
+            common_batch_set_zero_state(batch, llama_get_model(ctx), zeros);
+        }
+        if (state_out_sink_row >= 0) {
+            for (int32_t i = 0; i < batch.size(); ++i) {
+                batch.set_embd_state_out_row(i, state_out_sink_row);
+            }
+        }
         ret = llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
     }
     if (ret != 0) {
@@ -1744,7 +1757,7 @@ struct llama_context_params common_context_params_to_llama(const common_params &
     auto cparams = llama_context_default_params();
 
     cparams.n_ctx             = params.n_ctx;
-    cparams.n_seq_max         = params.n_parallel;
+    cparams.n_seq_max         = params.n_seq_max_override > 0 ? params.n_seq_max_override : params.n_parallel;
     cparams.n_rs_seq          = params.speculative.need_n_rs_seq();
     cparams.n_outputs_max     = std::max(params.n_outputs_max, 0);
     cparams.n_outputs_max_per_seq = std::max(params.n_outputs_max_per_seq, 0);
@@ -2268,6 +2281,14 @@ bool common_batch::set_embd_state_row(int32_t idx, int32_t row) {
     return true;
 }
 
+bool common_batch::set_embd_state_out_row(int32_t idx, int32_t row) {
+    if (idx < 0 || idx >= size() || row < 0 || tokens[idx].state_out_row >= 0) {
+        return false;
+    }
+    tokens[idx].state_out_row = row;
+    return true;
+}
+
 int32_t common_batch::add_embd(llama_embd embd, const llama_pos * pos, llama_seq_id seq_id, bool output) {
     token t = { LLAMA_TOKEN_NULL, { 0, 0, 0, 0 }, seq_id, output, embd, { nullptr, 0, 0 }, {} };
     for (int32_t j = 0; j < n_pos; ++j) {
@@ -2335,6 +2356,9 @@ llama_batch_ext * common_batch::get_sub_batch(int32_t off, int32_t n) {
         }
         if (t.state_row >= 0 && !llama_batch_ext_set_embd_state_row(res, idx, t.state_row)) {
             GGML_ABORT("%s: failed to set the state row of the entry at index %d\n", __func__, i);
+        }
+        if (t.state_out_row >= 0 && !llama_batch_ext_set_embd_state_out_row(res, idx, t.state_out_row)) {
+            GGML_ABORT("%s: failed to set the state out row of the entry at index %d\n", __func__, i);
         }
         if (t.decision_order != 0) {
             llama_batch_ext_set_decision_order(res, idx, (llama_decision_order) t.decision_order);
@@ -2421,6 +2445,583 @@ bool common_prompt_batch_decode(
     return true;
 }
 
+static size_t common_get_total_phys_ram() {
+#if defined(_WIN32)
+    MEMORYSTATUSEX status;
+    status.dwLength = sizeof(status);
+    if (GlobalMemoryStatusEx(&status)) {
+        return (size_t) status.ullTotalPhys;
+    }
+#elif defined(__APPLE__) && defined(__MACH__)
+    uint64_t mem = 0;
+    size_t len = sizeof(mem);
+    if (sysctlbyname("hw.memsize", &mem, &len, nullptr, 0) == 0) {
+        return (size_t) mem;
+    }
+#elif defined(_SC_PHYS_PAGES) && defined(_SC_PAGESIZE)
+    const long pages = sysconf(_SC_PHYS_PAGES);
+    const long page_size = sysconf(_SC_PAGESIZE);
+    if (pages > 0 && page_size > 0) {
+        return (size_t) pages * (size_t) page_size;
+    }
+#endif
+    return 0;
+}
+
+static size_t common_round_ckpt_cap(size_t needed) {
+    if (needed == 0) {
+        return 0;
+    }
+    if (needed >= (1ull << 20)) {
+        return GGML_PAD(needed, 2ull << 20);
+    }
+    return GGML_PAD(std::max<size_t>(needed, 1), 4096);
+}
+
+static void common_prefault_pages(void * ptr, size_t size) {
+    if (ptr == nullptr || size == 0) {
+        return;
+    }
+    volatile uint8_t * p = static_cast<volatile uint8_t *>(ptr);
+    for (size_t off = 0; off < size; off += 4096) {
+        p[off] = 0;
+    }
+    p[size - 1] = 0;
+}
+
+common_ckpt_buffer_pool::common_ckpt_buffer_pool(ggml_backend_buffer_type_t host_buft, size_t max_pageable_buffers)
+    : host_buft(host_buft)
+    , max_pageable_buffers(max_pageable_buffers) {
+    if (host_buft != nullptr) {
+        const size_t total_ram = common_get_total_phys_ram();
+        const size_t ram_cap   = total_ram > 0 ? (total_ram / 8) : (2048ull << 20);
+        const size_t buft_max  = ggml_backend_buft_get_max_size(host_buft);
+        max_single_pinned_bytes = buft_max;
+        max_pinned_bytes = std::min<size_t>({2048ull << 20, ram_cap, buft_max});
+    }
+    pinned_free.reserve(16);
+    pageable_free.reserve(max_pageable_buffers);
+}
+
+common_ckpt_buffer_pool::~common_ckpt_buffer_pool() {
+    drain();
+}
+
+bool common_ckpt_buffer_pool::ensure_standby_pinned(size_t needed) {
+    if (needed == 0) {
+        needed = get_last_ckpt_bytes();
+        if (needed < (16ull << 20)) {
+            return false;
+        }
+    }
+    if (host_buft == nullptr || max_pinned_bytes == 0 ||
+            needed > max_single_pinned_bytes || needed > max_pinned_bytes) {
+        return false;
+    }
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        for (const auto & e : pinned_free) {
+            if (e.cap >= needed) {
+                return true;
+            }
+        }
+    }
+
+    bool pool_hit = false;
+    pinned_entry e = acquire_pinned(needed, pool_hit);
+    if (e.buf == nullptr) {
+        return false;
+    }
+
+    release_pinned(e.buf, e.cap);
+    return true;
+}
+
+void common_ckpt_buffer_pool::record_ckpt_bytes(size_t bytes) {
+    std::lock_guard<std::mutex> lock(mtx);
+    last_ckpt_bytes = bytes;
+}
+
+size_t common_ckpt_buffer_pool::get_last_ckpt_bytes() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return last_ckpt_bytes;
+}
+
+void common_ckpt_buffer_pool::drain() {
+    std::vector<pinned_entry>      p_free;
+    std::vector<common_state_data> pg_free;
+    ggml_backend_buffer_t st = nullptr;
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        p_free.swap(pinned_free);
+        pg_free.swap(pageable_free);
+        for (const auto & e : p_free) {
+            pinned_bytes_used = pinned_bytes_used >= e.cap ? (pinned_bytes_used - e.cap) : 0;
+        }
+        st = staging_buf;
+        staging_buf = nullptr;
+        staging_cap = 0;
+    }
+
+    for (const auto & e : p_free) {
+        ggml_backend_buffer_free(e.buf);
+    }
+    if (st != nullptr) {
+        ggml_backend_buffer_free(st);
+    }
+}
+
+size_t common_ckpt_buffer_pool::get_max_pinned_bytes() const {
+    return max_pinned_bytes;
+}
+
+size_t common_ckpt_buffer_pool::get_pinned_bytes_used() const {
+    std::lock_guard<std::mutex> lock(mtx);
+    return pinned_bytes_used;
+}
+
+bool common_ckpt_buffer_pool::has_pinned_support() const {
+    return host_buft != nullptr && max_pinned_bytes > 0;
+}
+
+void common_ckpt_buffer_pool::demote_checkpoint(common_prompt_checkpoint & ckpt) {
+    ckpt.data_tgt.demote_to_pageable();
+}
+
+void common_ckpt_buffer_pool::demote_checkpoint(const std::shared_ptr<const common_prompt_checkpoint> & ckpt) {
+    if (ckpt) {
+        std::const_pointer_cast<common_prompt_checkpoint>(ckpt)->data_tgt.demote_to_pageable();
+    }
+}
+
+common_ckpt_buffer_pool::pinned_entry common_ckpt_buffer_pool::acquire_pinned(size_t needed, bool & pool_hit) {
+    pool_hit = false;
+    if (needed == 0 || host_buft == nullptr || max_pinned_bytes == 0 ||
+            needed > max_single_pinned_bytes || needed > max_pinned_bytes) {
+        return {};
+    }
+
+    size_t alloc_cap = common_round_ckpt_cap(needed);
+    alloc_cap = std::min(alloc_cap, max_single_pinned_bytes);
+    alloc_cap = std::min(alloc_cap, max_pinned_bytes);
+
+    std::vector<ggml_backend_buffer_t> to_free;
+    bool can_alloc = false;
+
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+
+        size_t best_idx = pinned_free.size();
+        for (size_t i = 0; i < pinned_free.size(); ++i) {
+            if (pinned_free[i].cap >= needed) {
+                if (best_idx == pinned_free.size() || pinned_free[i].cap < pinned_free[best_idx].cap) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx < pinned_free.size()) {
+            pinned_entry e = pinned_free[best_idx];
+            pinned_free[best_idx] = pinned_free.back();
+            pinned_free.pop_back();
+            pool_hit = true;
+            return e;
+        }
+
+        // Evict undersized free buffers if needed to make room under pinned quota
+        while (pinned_bytes_used + alloc_cap > max_pinned_bytes && !pinned_free.empty()) {
+            pinned_entry e = pinned_free.back();
+            pinned_free.pop_back();
+            pinned_bytes_used = pinned_bytes_used >= e.cap ? (pinned_bytes_used - e.cap) : 0;
+            to_free.push_back(e.buf);
+        }
+
+        can_alloc = (pinned_bytes_used + alloc_cap <= max_pinned_bytes);
+        if (can_alloc) {
+            pinned_bytes_used += alloc_cap;
+        }
+    }
+
+    for (ggml_backend_buffer_t b : to_free) {
+        ggml_backend_buffer_free(b);
+    }
+
+    if (!can_alloc) {
+        return {};
+    }
+
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_cap);
+    void * base = (buf != nullptr && ggml_backend_buffer_get_type(buf) == host_buft)
+                ? ggml_backend_buffer_get_base(buf)
+                : nullptr;
+    if (buf == nullptr || base == nullptr) {
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+        std::lock_guard<std::mutex> lock(mtx);
+        pinned_bytes_used = pinned_bytes_used >= alloc_cap ? (pinned_bytes_used - alloc_cap) : 0;
+        return {};
+    }
+
+    common_prefault_pages(base, alloc_cap);
+    return {buf, alloc_cap};
+}
+
+void common_ckpt_buffer_pool::release_pinned(ggml_backend_buffer_t buf, size_t cap) noexcept {
+    if (buf == nullptr) {
+        return;
+    }
+    try {
+        std::lock_guard<std::mutex> lock(mtx);
+        pinned_free.push_back({buf, cap});
+    } catch (...) {
+        free_pinned_direct(buf, cap);
+    }
+}
+
+void common_ckpt_buffer_pool::free_pinned_direct(ggml_backend_buffer_t buf, size_t cap) noexcept {
+    if (buf == nullptr) {
+        return;
+    }
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        pinned_bytes_used = pinned_bytes_used >= cap ? (pinned_bytes_used - cap) : 0;
+    }
+    ggml_backend_buffer_free(buf);
+}
+
+common_state_data common_ckpt_buffer_pool::acquire_pageable(size_t needed, bool & pool_hit) {
+    pool_hit = false;
+    if (needed == 0) {
+        return {};
+    }
+
+    std::vector<common_state_data> to_drop;
+    {
+        std::lock_guard<std::mutex> lock(mtx);
+        size_t best_idx = pageable_free.size();
+        for (size_t i = 0; i < pageable_free.size(); ++i) {
+            if (pageable_free[i].size() >= needed) {
+                if (best_idx == pageable_free.size() || pageable_free[i].size() < pageable_free[best_idx].size()) {
+                    best_idx = i;
+                }
+            }
+        }
+        if (best_idx < pageable_free.size()) {
+            common_state_data res = std::move(pageable_free[best_idx]);
+            pageable_free[best_idx] = std::move(pageable_free.back());
+            pageable_free.pop_back();
+            pool_hit = true;
+            return res;
+        }
+        if (!pageable_free.empty()) {
+            to_drop.swap(pageable_free);
+        }
+    }
+    to_drop.clear();
+
+    const size_t alloc_cap = common_round_ckpt_cap(needed);
+    common_state_data res(alloc_cap);
+    common_prefault_pages(res.data(), alloc_cap);
+    return res;
+}
+
+void common_ckpt_buffer_pool::release_pageable(common_state_data && data) noexcept {
+    if (data.empty()) {
+        return;
+    }
+    common_state_data discarded;
+    try {
+        std::lock_guard<std::mutex> lock(mtx);
+        if (max_pageable_buffers == 0) {
+            discarded = std::move(data);
+        } else if (pageable_free.size() < max_pageable_buffers) {
+            pageable_free.push_back(std::move(data));
+        } else {
+            size_t min_idx = 0;
+            for (size_t i = 1; i < pageable_free.size(); ++i) {
+                if (pageable_free[i].size() < pageable_free[min_idx].size()) {
+                    min_idx = i;
+                }
+            }
+            if (data.size() > pageable_free[min_idx].size()) {
+                discarded = std::move(pageable_free[min_idx]);
+                pageable_free[min_idx] = std::move(data);
+            } else {
+                discarded = std::move(data);
+            }
+        }
+    } catch (...) {
+        // drop data on error
+    }
+}
+
+void * common_ckpt_buffer_pool::acquire_staging(size_t needed) {
+    if (needed == 0 || host_buft == nullptr || max_pinned_bytes == 0 ||
+            needed > max_single_pinned_bytes || needed > max_pinned_bytes) {
+        return nullptr;
+    }
+    if (staging_buf != nullptr && staging_cap >= needed) {
+        return ggml_backend_buffer_get_base(staging_buf);
+    }
+
+    if (staging_buf != nullptr) {
+        ggml_backend_buffer_free(staging_buf);
+        staging_buf = nullptr;
+        staging_cap = 0;
+    }
+
+    size_t alloc_cap = common_round_ckpt_cap(needed);
+    alloc_cap = std::min(alloc_cap, max_single_pinned_bytes);
+    alloc_cap = std::min(alloc_cap, max_pinned_bytes);
+
+    ggml_backend_buffer_t buf = ggml_backend_buft_alloc_buffer(host_buft, alloc_cap);
+    void * base = (buf != nullptr && ggml_backend_buffer_get_type(buf) == host_buft)
+                ? ggml_backend_buffer_get_base(buf)
+                : nullptr;
+    if (buf == nullptr || base == nullptr) {
+        if (buf != nullptr) {
+            ggml_backend_buffer_free(buf);
+        }
+        return nullptr;
+    }
+
+    common_prefault_pages(base, alloc_cap);
+    staging_buf = buf;
+    staging_cap = alloc_cap;
+    return base;
+}
+
+common_state_buffer::~common_state_buffer() {
+    release_to_pool();
+}
+
+common_state_buffer::common_state_buffer(common_state_buffer && other) noexcept
+    : pinned_buf(other.pinned_buf)
+    , pageable(std::move(other.pageable))
+    , logical_size(other.logical_size)
+    , cap(other.cap)
+    , is_pinned_mem(other.is_pinned_mem)
+    , pool_weak(std::move(other.pool_weak)) {
+    other.pinned_buf    = nullptr;
+    other.logical_size  = 0;
+    other.cap           = 0;
+    other.is_pinned_mem = false;
+    other.pool_weak.reset();
+    other.pageable.clear();
+}
+
+common_state_buffer & common_state_buffer::operator=(common_state_buffer && other) noexcept {
+    if (this != &other) {
+        release_to_pool();
+        pinned_buf    = other.pinned_buf;
+        pageable      = std::move(other.pageable);
+        logical_size  = other.logical_size;
+        cap           = other.cap;
+        is_pinned_mem = other.is_pinned_mem;
+        pool_weak     = std::move(other.pool_weak);
+
+        other.pinned_buf    = nullptr;
+        other.logical_size  = 0;
+        other.cap           = 0;
+        other.is_pinned_mem = false;
+        other.pool_weak.reset();
+        other.pageable.clear();
+    }
+    return *this;
+}
+
+size_t common_state_buffer::size() const noexcept {
+    return logical_size;
+}
+
+bool common_state_buffer::empty() const noexcept {
+    return logical_size == 0;
+}
+
+size_t common_state_buffer::capacity() const noexcept {
+    return cap;
+}
+
+bool common_state_buffer::is_pinned() const noexcept {
+    return is_pinned_mem && pinned_buf != nullptr;
+}
+
+uint8_t * common_state_buffer::data() noexcept {
+    if (pinned_buf != nullptr) {
+        return static_cast<uint8_t *>(ggml_backend_buffer_get_base(pinned_buf));
+    }
+    return pageable.data();
+}
+
+const uint8_t * common_state_buffer::data() const noexcept {
+    if (pinned_buf != nullptr) {
+        return static_cast<const uint8_t *>(ggml_backend_buffer_get_base(pinned_buf));
+    }
+    return pageable.data();
+}
+
+void common_state_buffer::clear() noexcept {
+    release_to_pool();
+}
+
+void common_state_buffer::resize(size_t n) {
+    if (n == 0) {
+        logical_size = 0;
+        return;
+    }
+    if (cap >= n) {
+        logical_size = n;
+        return;
+    }
+
+    auto pool = pool_weak.lock();
+    if (!pool) {
+        if (is_pinned_mem && pinned_buf != nullptr) {
+            demote_to_pageable();
+            if (cap >= n) {
+                logical_size = n;
+                return;
+            }
+        }
+        pageable.resize(n);
+        logical_size  = n;
+        cap           = pageable.size();
+        is_pinned_mem = false;
+        return;
+    }
+
+    const size_t old_size = logical_size;
+    common_state_data preserved;
+    if (old_size > 0) {
+        preserved.resize(old_size);
+        std::memcpy(preserved.data(), data(), old_size);
+    }
+
+    release_to_pool();
+
+    bool pool_hit = false;
+    auto pinned = pool->acquire_pinned(n, pool_hit);
+    if (pinned.buf != nullptr) {
+        pinned_buf    = pinned.buf;
+        cap           = pinned.cap;
+        logical_size  = n;
+        is_pinned_mem = true;
+        pool_weak     = pool->weak_from_this();
+    } else {
+        pageable      = pool->acquire_pageable(n, pool_hit);
+        cap           = pageable.size();
+        logical_size  = n;
+        is_pinned_mem = false;
+        pool_weak     = pool->weak_from_this();
+    }
+
+    if (old_size > 0) {
+        std::memcpy(data(), preserved.data(), std::min(old_size, n));
+    }
+}
+
+void common_state_buffer::release_to_pool() noexcept {
+    auto pool = pool_weak.lock();
+    if (pinned_buf != nullptr) {
+        if (pool) {
+            pool->release_pinned(pinned_buf, cap);
+        } else {
+            ggml_backend_buffer_free(pinned_buf);
+        }
+        pinned_buf = nullptr;
+    } else if (!pageable.empty()) {
+        if (pool) {
+            pool->release_pageable(std::move(pageable));
+        }
+        pageable.clear();
+    }
+    logical_size  = 0;
+    cap           = 0;
+    is_pinned_mem = false;
+    pool_weak.reset();
+}
+
+void common_state_buffer::demote_to_pageable() {
+    if (!is_pinned_mem || pinned_buf == nullptr) {
+        return;
+    }
+
+    common_state_data tmp;
+    if (logical_size > 0) {
+        tmp.resize(logical_size);
+        std::memcpy(tmp.data(), ggml_backend_buffer_get_base(pinned_buf), logical_size);
+    }
+
+    auto pool = pool_weak.lock();
+    if (pool) {
+        pool->free_pinned_direct(pinned_buf, cap);
+    } else {
+        ggml_backend_buffer_free(pinned_buf);
+    }
+
+    pinned_buf    = nullptr;
+    is_pinned_mem = false;
+    pageable      = std::move(tmp);
+    cap           = pageable.size();
+    pool_weak.reset();
+}
+
+void common_state_buffer::prepare_for_write(
+        size_t n,
+        const std::shared_ptr<common_ckpt_buffer_pool> & pool,
+        common_ckpt_update_stats & stats) {
+    if (n == 0) {
+        release_to_pool();
+        return;
+    }
+
+    if (!pool) {
+        if (is_pinned_mem || !pool_weak.expired()) {
+            release_to_pool();
+        }
+        logical_size = 0;
+        resize(n);
+        return;
+    }
+
+    auto cur_pool = pool_weak.lock();
+    if (is_pinned_mem && pinned_buf != nullptr && cur_pool == pool && cap >= n) {
+        logical_size   = n;
+        stats.pinned   = true;
+        stats.pool_hit = true;
+        return;
+    }
+
+    const bool had_sufficient_pageable = !is_pinned_mem && !pageable.empty() && cap >= n;
+    release_to_pool();
+
+    bool hit = false;
+    auto pinned = pool->acquire_pinned(n, hit);
+    if (pinned.buf != nullptr) {
+        pinned_buf          = pinned.buf;
+        cap                 = pinned.cap;
+        logical_size        = n;
+        is_pinned_mem       = true;
+        pool_weak           = pool->weak_from_this();
+        stats.pinned        = true;
+        stats.pool_hit      = hit;
+        stats.tier_upgraded = had_sufficient_pageable;
+        return;
+    }
+
+    bool pg_hit = false;
+    pageable            = pool->acquire_pageable(n, pg_hit);
+    cap                 = pageable.size();
+    logical_size        = n;
+    is_pinned_mem       = false;
+    pool_weak           = pool->weak_from_this();
+    stats.pinned        = false;
+    stats.pool_hit      = pg_hit;
+    stats.tier_upgraded = false;
+}
+
 size_t common_prompt_checkpoint::size() const {
     return data_tgt.size() + data_dft.size() + data_spec.size();
 }
@@ -2452,18 +3053,62 @@ void common_prompt_checkpoint::update_pos(
 void common_prompt_checkpoint::update_tgt(
         llama_context * ctx,
         llama_seq_id seq_id,
-        llama_state_seq_flags flags) {
+        llama_state_seq_flags flags,
+        const std::shared_ptr<common_ckpt_buffer_pool> & pool,
+        common_ckpt_update_stats * stats) {
+    common_ckpt_update_stats local_stats;
     if (ctx == nullptr) {
+        if (stats != nullptr) {
+            *stats = local_stats;
+        }
         return;
     }
 
     const size_t ckpt_size = llama_state_seq_get_size_ext(ctx, seq_id, flags);
+    if (ckpt_size == 0) {
+        data_tgt.clear();
+        if (stats != nullptr) {
+            *stats = local_stats;
+        }
+        return;
+    }
 
-    data_tgt.resize(ckpt_size);
+    if (pool) {
+        pool->record_ckpt_bytes(ckpt_size);
+    }
 
-    const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
-    if (n != ckpt_size) {
-        GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+    const int64_t t0 = ggml_time_us();
+    data_tgt.prepare_for_write(ckpt_size, pool, local_stats);
+    const int64_t t1 = ggml_time_us();
+
+    if (data_tgt.is_pinned() || !pool) {
+        const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+        if (n != ckpt_size) {
+            GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+        }
+    } else {
+        void * staging_ptr = pool->acquire_staging(ckpt_size);
+        if (staging_ptr != nullptr) {
+            local_stats.staged = true;
+            const size_t n = llama_state_seq_get_data_ext(ctx, static_cast<uint8_t *>(staging_ptr), ckpt_size, seq_id, flags);
+            if (n != ckpt_size) {
+                GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+            }
+            std::memcpy(data_tgt.data(), staging_ptr, ckpt_size);
+        } else {
+            const size_t n = llama_state_seq_get_data_ext(ctx, data_tgt.data(), ckpt_size, seq_id, flags);
+            if (n != ckpt_size) {
+                GGML_ABORT("checkpoint size mismatch: expected %zu, got %zu\n", ckpt_size, n);
+            }
+        }
+    }
+
+    const int64_t t2 = ggml_time_us();
+    local_stats.t_alloc_ms = (t1 - t0) / 1000.0;
+    local_stats.t_d2h_ms   = (t2 - t1) / 1000.0;
+
+    if (stats != nullptr) {
+        *stats = local_stats;
     }
 }
 

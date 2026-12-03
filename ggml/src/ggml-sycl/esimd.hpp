@@ -5,6 +5,7 @@
 #include <sycl/ext/intel/experimental/grf_size_properties.hpp>
 
 #include "common.hpp"
+#include <type_traits>
 
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
 #include <sycl/ext/intel/esimd/xmx/dpas.hpp>
@@ -1024,7 +1025,7 @@ template <bool SR> using xmx_traits_q5_k = xmx_traits_q45_k<true, SR>;
 
 // registers per thread, the large file halves the resident threads but avoids spills in wide tiles, the fused
 // kernel keeps two sets of weights and scales and always takes it
-template <typename T, int NC, bool FUSED> constexpr int xmx_grf() {
+template <typename T, int NC, bool FUSED, typename TG = T> constexpr int xmx_grf() {
     return FUSED || NC >= T::nc_wide ? 256 : 128;
 }
 
@@ -1149,7 +1150,7 @@ template <int N> ESIMD_INLINE simd<float, N> xmx_glu_act(const simd<float, N> & 
 // weights instead, zeros in B drop the other half of K.
 // KS is the most threads that split K for one tile, the launch may use fewer.
 // FUSED computes up * act(gate) from the weights vx (up) and vg (gate), reading the activations once.
-template <typename T, int NC, int KS, bool FUSED>
+template <typename T, int NC, int KS, bool FUSED, typename TG = T>
 ESIMD_INLINE void xmx_mul_mat(const void * vx,
                               const void * vg,
                               const char * vy,
@@ -1178,7 +1179,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     const int  bpr  = ncols / QK_K;
     const int  row0 = tile * NT;
     const auto c    = T::make(vx, nrows, bpr, row0);
-    const auto cg   = T::make(FUSED ? vg : vx, nrows, bpr, row0);
+    const auto cg   = TG::make(FUSED ? vg : vx, nrows, bpr, row0);
 
     simd<uint32_t, NT> rows;
 #pragma unroll
@@ -1198,15 +1199,15 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
     simd<int8_t, 512>    Bl  = int8_t(0);
     simd<int8_t, 512>    Bh  = int8_t(0);
     simd<int8_t, 512>    Ol  = int8_t(0);
-    if constexpr (T::has_min) {
+    if constexpr (T::has_min || (FUSED && TG::has_min)) {
         Ol = int8_t(1);
     }
 
     for (int sb = lid; sb < bpr; sb += ks) {
-        auto                 sc = T::load_scales(c, sb, rows);
-        typename T::scales_t scg;
+        auto                  sc = T::load_scales(c, sb, rows);
+        typename TG::scales_t scg;
         if constexpr (FUSED) {
-            scg = T::load_scales(cg, sb, rows);
+            scg = TG::load_scales(cg, sb, rows);
         }
 
         // d of the 8 groups of the super-block, [column * 8 + group]
@@ -1220,10 +1221,10 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
 
 #pragma unroll
         for (int part = 0; part < 2; ++part) {
-            const auto         pd = T::load_part(c, sb, part);
-            typename T::part_t pdg;
+            const auto          pd = T::load_part(c, sb, part);
+            typename TG::part_t pdg;
             if constexpr (FUSED) {
-                pdg = T::load_part(cg, sb, part);
+                pdg = TG::load_part(cg, sb, part);
             }
 
             simd<uint32_t, 16 * RC> A2[NB];  // quants of two groups
@@ -1249,7 +1250,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
 
                 xmx_group<T, NC>(Cf, pd, sc, A2, d8f, Bl, Bh, Ol, g, part);
                 if constexpr (FUSED) {
-                    xmx_group<T, NC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part);
+                    xmx_group<TG, NC>(Cfg, pdg, scg, A2, d8f, Bl, Bh, Ol, g, part);
                 }
             }
         }
@@ -1302,7 +1303,7 @@ ESIMD_INLINE void xmx_mul_mat(const void * vx,
 
 // KS_MAX bounds the threads that split K for one tile, the launch uses as few as keep every thread to the same
 // number of super-blocks as the busiest one
-template <typename T, int NC, int KS_MAX, bool FUSED>
+template <typename T, int NC, int KS_MAX, bool FUSED, typename TG = T>
 static void xmx_mul_mat_launch_ks(const void *    vx,
                                   const void *    vg,
                                   const char *    vy,
@@ -1322,16 +1323,16 @@ static void xmx_mul_mat_launch_ks(const void *    vx,
     stream->submit([&](sycl::handler & cgh) {
         cgh.parallel_for(sycl::nd_range<1>(sycl::range<1>(n_tiles * ks), sycl::range<1>(ks)),
                          sycl::ext::oneapi::experimental::properties{
-                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED>()> },
+                             sycl::ext::intel::experimental::grf_size<xmx_grf<T, NC, FUSED, TG>()> },
                          [=](sycl::nd_item<1> it) [[intel::sycl_explicit_simd]] {
-                             xmx_mul_mat<T, NC, KS_MAX, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd,
-                                                               glu_op, (int) it.get_group(0), (int) it.get_local_id(0),
-                                                               ks);
+                             xmx_mul_mat<T, NC, KS_MAX, FUSED, TG>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes,
+                                                                   ldd, glu_op, (int) it.get_group(0),
+                                                                   (int) it.get_local_id(0), ks);
                          });
     });
 }
 
-template <typename T, int NC, bool FUSED>
+template <typename T, int NC, bool FUSED, typename TG = T>
 static void xmx_mul_mat_launch(const void *    vx,
                                const void *    vg,
                                const char *    vy,
@@ -1345,12 +1346,12 @@ static void xmx_mul_mat_launch(const void *    vx,
                                dpct::queue_ptr stream) {
     // the fused kernel keeps two sets of accumulators in shared memory, half the threads for the same size
     constexpr int ks_max = xmx_n_split<NC>() / (FUSED ? 2 : 1);
-    xmx_mul_mat_launch_ks<T, NC, ks_max, FUSED>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op,
-                                                stream);
+    xmx_mul_mat_launch_ks<T, NC, ks_max, FUSED, TG>(vx, vg, vy, dst, ncols, nrows, ncv, stride_y_bytes, ldd, glu_op,
+                                                    stream);
 }
 
 // FUSED: vx and vg are the up and gate weights, dst gets up * act(gate) with glu_op a ggml_glu_op
-template <typename T, bool FUSED = false>
+template <typename T, bool FUSED = false, typename TG = T>
 static void xmx_mul_mat_ncols(const void *    vx,
                               const void *    vg,
                               const char *    vy,
@@ -1362,16 +1363,16 @@ static void xmx_mul_mat_ncols(const void *    vx,
                               const int       ldd,
                               const int       glu_op,
                               dpct::queue_ptr stream) {
-    constexpr int chunk_max = FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK;
+    constexpr int chunk_max = (FUSED && !std::is_same_v<T, TG>) ? 8 : (FUSED ? XMX_FUSED_CHUNK : XMX_CHUNK);
     for (int c0 = 0; c0 < ncols_dst; c0 += chunk_max) {
         const int    n  = std::min(chunk_max, ncols_dst - c0);
         const char * y  = vy + (size_t) c0 * stride_y_bytes;
         float *      d  = dst + (size_t) c0 * ldd;
         const int    nc = n > 32 ? 64 : (n > 16 ? 32 : (n > 8 ? 16 : n));
         switch (nc) {
-#define XMX_CASE(N)                                                                                          \
-    case N:                                                                                                  \
-        xmx_mul_mat_launch<T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
+#define XMX_CASE(N)                                                                                              \
+    case N:                                                                                                      \
+        xmx_mul_mat_launch<T, N, FUSED, TG>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
         break
             XMX_CASE(1);
             XMX_CASE(2);
@@ -1383,11 +1384,11 @@ static void xmx_mul_mat_ncols(const void *    vx,
             XMX_CASE(8);
 #undef XMX_CASE
             // short row variants are for tests, not built for the wide tiles
-#define XMX_CASE_WIDE(N)                                                                                         \
-    case N:                                                                                                      \
-        if constexpr (!T::short_rows && (!FUSED || N <= XMX_FUSED_CHUNK)) {                                      \
-            xmx_mul_mat_launch<T, N, FUSED>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
-        }                                                                                                        \
+#define XMX_CASE_WIDE(N)                                                                                             \
+    case N:                                                                                                          \
+        if constexpr (!T::short_rows && (!FUSED || (std::is_same_v<T, TG> && N <= XMX_FUSED_CHUNK))) {               \
+            xmx_mul_mat_launch<T, N, FUSED, TG>(vx, vg, y, d, ncols, nrows, n, stride_y_bytes, ldd, glu_op, stream); \
+        }                                                                                                            \
         break
             XMX_CASE_WIDE(16);
             XMX_CASE_WIDE(32);

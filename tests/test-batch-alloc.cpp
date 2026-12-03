@@ -1,6 +1,10 @@
 #include "testing.h"
 
 #include "llama.h"
+#include "llama-cpp.h"
+#include "ggml-backend.h"
+#include "ggml-cpp.h"
+#include "gguf.h"
 
 #include "../src/llama-batch.h"
 #include "../src/llama-arch.h"
@@ -8,8 +12,13 @@
 #include "../src/llama-memory.h"
 #include "../src/llama-vocab.h"
 
+#include <algorithm>
+#include <chrono>
+#include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <initializer_list>
+#include <limits>
 #include <map>
 #include <string>
 #include <utility>
@@ -1180,6 +1189,509 @@ static void test_mtp_embd_width(testing & t) {
     });
 }
 
+static void test_state_rows(testing & t) {
+    llama_vocab vocab;
+
+    t.test("set_embd_state_row_validation", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        const int32_t idx = bb.add_tok(5, 0, 0, true);
+
+        t.assert_true("negative idx rejected", !llama_batch_ext_set_embd_state_row(&bb.b, -1, 0));
+        t.assert_true("oob idx rejected",      !llama_batch_ext_set_embd_state_row(&bb.b,  1, 0));
+        t.assert_true("negative row rejected", !llama_batch_ext_set_embd_state_row(&bb.b, idx, -1));
+        t.assert_true("valid row accepted",     llama_batch_ext_set_embd_state_row(&bb.b, idx, 7));
+        t.assert_true("double set rejected",   !llama_batch_ext_set_embd_state_row(&bb.b, idx, 8));
+        t.assert_equal(7, bb.b.tokens[idx].state_row);
+    });
+
+    t.test("set_embd_state_out_row_validation", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        const int32_t idx = bb.add_tok(5, 0, 0, true);
+
+        t.assert_true("negative idx rejected", !llama_batch_ext_set_embd_state_out_row(&bb.b, -1, 0));
+        t.assert_true("oob idx rejected",      !llama_batch_ext_set_embd_state_out_row(&bb.b,  1, 0));
+        t.assert_true("negative row rejected", !llama_batch_ext_set_embd_state_out_row(&bb.b, idx, -1));
+        t.assert_true("valid row accepted",     llama_batch_ext_set_embd_state_out_row(&bb.b, idx, 42));
+        t.assert_true("double set rejected",   !llama_batch_ext_set_embd_state_out_row(&bb.b, idx, 43));
+        t.assert_equal(42, bb.b.tokens[idx].state_out_row);
+
+        // state_row and state_out_row can coexist on the same entry (draft self-feed)
+        t.assert_true("state_row allowed alongside state_out_row", llama_batch_ext_set_embd_state_row(&bb.b, idx, 12));
+        llama_batch_allocr ba(1);
+        t.assert_true("init accepts both state_row and state_out_row", ba.init(bb.b, vocab, false));
+    });
+
+    t.test("rejects_mixed_presence", [&](testing & t) {
+        llama_batch_allocr ba(1);
+
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t i0 = bb.add_tok(1, 0, 0, false);
+            bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb.b, i0, 5));
+            t.assert_true("first set, second unset", !ba.init(bb.b, vocab, false));
+        }
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            bb.add_tok(1, 0, 0, false);
+            const int32_t i1 = bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb.b, i1, 5));
+            t.assert_true("first unset, second set", !ba.init(bb.b, vocab, false));
+        }
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t i0 = bb.add_tok(1, 0, 0, false);
+            bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, i0, 3));
+            t.assert_true("state_row first set, second unset", !ba.init(bb.b, vocab, false));
+        }
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            bb.add_tok(1, 0, 0, false);
+            const int32_t i1 = bb.add_tok(2, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, i1, 3));
+            t.assert_true("state_row first unset, second set", !ba.init(bb.b, vocab, false));
+        }
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t i0 = bb.add_tok(1, 0, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, i0, 3));
+            bb.b.tokens[i0].has_state = true;
+            t.assert_true("state embedding and state_row rejected", !ba.init(bb.b, vocab, false));
+        }
+    });
+
+    t.test("propagates_across_split_simple", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        for (int i = 0; i < 5; ++i) {
+            const int32_t idx = bb.add_tok(10 + i, i, 0, i == 1 || i == 4);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, idx, 10 + i));
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb.b, idx, 100 + i));
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        auto check_split = [&]() {
+            llama_ubatch ub0 = ba.split_simple(2);
+            t.assert_equal(2u, ub0.n_tokens);
+            t.assert_true(ub0.data != nullptr);
+            t.assert_equal((size_t) 2, ub0.data->embd_state_row.size());
+            t.assert_equal((size_t) 2, ub0.data->embd_state_out_row.size());
+            t.assert_equal(10,  ub0.data->embd_state_row[0]);
+            t.assert_equal(11,  ub0.data->embd_state_row[1]);
+            t.assert_equal(100, ub0.data->embd_state_out_row[0]);
+            t.assert_equal(101, ub0.data->embd_state_out_row[1]);
+
+            llama_ubatch ub1 = ba.split_simple(2);
+            t.assert_equal(2u, ub1.n_tokens);
+            t.assert_true(ub1.data != nullptr);
+            t.assert_equal((size_t) 2, ub1.data->embd_state_row.size());
+            t.assert_equal((size_t) 2, ub1.data->embd_state_out_row.size());
+            t.assert_equal(12,  ub1.data->embd_state_row[0]);
+            t.assert_equal(13,  ub1.data->embd_state_row[1]);
+            t.assert_equal(102, ub1.data->embd_state_out_row[0]);
+            t.assert_equal(103, ub1.data->embd_state_out_row[1]);
+
+            llama_ubatch ub2 = ba.split_simple(2);
+            t.assert_equal(1u, ub2.n_tokens);
+            t.assert_true(ub2.data != nullptr);
+            t.assert_equal((size_t) 1, ub2.data->embd_state_row.size());
+            t.assert_equal((size_t) 1, ub2.data->embd_state_out_row.size());
+            t.assert_equal(14,  ub2.data->embd_state_row[0]);
+            t.assert_equal(104, ub2.data->embd_state_out_row[0]);
+
+            t.assert_equal(0u, ba.split_simple(2).n_tokens);
+        };
+
+        check_split();
+        ba.split_reset();
+        check_split();
+    });
+
+    t.test("propagates_across_split_seq_and_equal", [&](testing & t) {
+        batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+        const llama_seq_id seqs[5] = { 0, 1, 0, 1, 0 };
+        const llama_pos    poss[5] = { 0, 0, 1, 1, 2 };
+        const int32_t      in_r[5] = { 10, 20, 11, 21, 12 };
+        const int32_t      out_r[5] = { 200, 300, 201, 301, 202 };
+
+        for (int i = 0; i < 5; ++i) {
+            const int32_t idx = bb.add_tok(10 + i, poss[i], seqs[i], i >= 3);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, idx, in_r[i]));
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb.b, idx, out_r[i]));
+        }
+
+        llama_batch_allocr ba(1);
+        t.assert_true(ba.init(bb.b, vocab, false));
+
+        // split_seq regroups interleaved tokens by sequence
+        {
+            llama_ubatch u0 = ba.split_seq(8);
+            t.assert_equal(3u, u0.n_tokens);
+            t.assert_equal(0, u0.seq_id[0][0]);
+            t.assert_equal((size_t) 3, u0.data->embd_state_row.size());
+            t.assert_equal((size_t) 3, u0.data->embd_state_out_row.size());
+            t.assert_equal(10,  u0.data->embd_state_row[0]);
+            t.assert_equal(11,  u0.data->embd_state_row[1]);
+            t.assert_equal(12,  u0.data->embd_state_row[2]);
+            t.assert_equal(200, u0.data->embd_state_out_row[0]);
+            t.assert_equal(201, u0.data->embd_state_out_row[1]);
+            t.assert_equal(202, u0.data->embd_state_out_row[2]);
+
+            llama_ubatch u1 = ba.split_seq(8);
+            t.assert_equal(2u, u1.n_tokens);
+            t.assert_equal(1, u1.seq_id[0][0]);
+            t.assert_equal((size_t) 2, u1.data->embd_state_row.size());
+            t.assert_equal((size_t) 2, u1.data->embd_state_out_row.size());
+            t.assert_equal(20,  u1.data->embd_state_row[0]);
+            t.assert_equal(21,  u1.data->embd_state_row[1]);
+            t.assert_equal(300, u1.data->embd_state_out_row[0]);
+            t.assert_equal(301, u1.data->embd_state_out_row[1]);
+
+            t.assert_equal(0u, ba.split_seq(8).n_tokens);
+        }
+
+        // split_equal packs [seq 0 (2), seq 1 (2)] then [seq 0 (1)]
+        ba.split_reset();
+        {
+            llama_ubatch u0 = ba.split_equal(8, false, 0);
+            t.assert_equal(4u, u0.n_tokens);
+            const int32_t exp_in0[4]  = { 10, 11, 20, 21 };
+            const int32_t exp_out0[4] = { 200, 201, 300, 301 };
+            for (int i = 0; i < 4; ++i) {
+                t.assert_equal(exp_in0[i],  u0.data->embd_state_row[i]);
+                t.assert_equal(exp_out0[i], u0.data->embd_state_out_row[i]);
+            }
+
+            llama_ubatch u1 = ba.split_equal(8, false, 0);
+            t.assert_equal(1u, u1.n_tokens);
+            t.assert_equal(12,  u1.data->embd_state_row[0]);
+            t.assert_equal(202, u1.data->embd_state_out_row[0]);
+
+            t.assert_equal(0u, ba.split_equal(8, false, 0).n_tokens);
+        }
+    });
+
+    t.test("empty_when_unset_and_cleared_on_reuse", [&](testing & t) {
+        llama_batch_allocr ba(1);
+
+        // state_row only -> embd_state_out_row stays empty
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t idx = bb.add_tok(1, 0, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_row(&bb.b, idx, 9));
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_simple(1);
+            t.assert_equal((size_t) 1, ub.data->embd_state_row.size());
+            t.assert_equal(9, ub.data->embd_state_row[0]);
+            t.assert_true(ub.data->embd_state_out_row.empty());
+        }
+
+        // state_out_row only -> previous state_row_vec is cleared
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t idx = bb.add_tok(2, 0, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb.b, idx, 15));
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_simple(1);
+            t.assert_true(ub.data->embd_state_row.empty());
+            t.assert_equal((size_t) 1, ub.data->embd_state_out_row.size());
+            t.assert_equal(15, ub.data->embd_state_out_row[0]);
+        }
+
+        // plain batch -> both vectors are empty
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            bb.add_tok(3, 0, 0, true);
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_simple(1);
+            t.assert_true(ub.data->embd_state_row.empty());
+            t.assert_true(ub.data->embd_state_out_row.empty());
+        }
+    });
+
+    t.test("reuse_after_failed_init_and_bounds", [&](testing & t) {
+        llama_batch_allocr ba(1);
+        const int32_t int_min = std::numeric_limits<int32_t>::min();
+        const int32_t int_max = std::numeric_limits<int32_t>::max();
+
+        // INT32_MIN rejected, INT32_MAX accepted and propagated
+        {
+            batch_builder bb(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t idx = bb.add_tok(1, 0, 0, true);
+            t.assert_true("INT32_MIN rejected", !llama_batch_ext_set_embd_state_out_row(&bb.b, idx, int_min));
+            t.assert_true("INT32_MAX accepted",  llama_batch_ext_set_embd_state_out_row(&bb.b, idx, int_max));
+            t.assert_true(ba.init(bb.b, vocab, false));
+
+            llama_ubatch ub = ba.split_simple(1);
+            t.assert_equal((size_t) 1, ub.data->embd_state_out_row.size());
+            t.assert_equal(int_max, ub.data->embd_state_out_row[0]);
+        }
+
+        // failed init on mixed state_out_row leaves allocator reusable for plain batch
+        {
+            batch_builder bb_bad(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            const int32_t i0 = bb_bad.add_tok(2, 0, 0, false);
+            bb_bad.add_tok(3, 1, 0, true);
+            t.assert_true(llama_batch_ext_set_embd_state_out_row(&bb_bad.b, i0, 5));
+            t.assert_true(!ba.init(bb_bad.b, vocab, false));
+
+            batch_builder bb_ok(2, nullptr, 4, 1, /*n_vocab*/ 100);
+            bb_ok.add_tok(4, 0, 0, true);
+            t.assert_true(ba.init(bb_ok.b, vocab, false));
+
+            llama_ubatch ub = ba.split_simple(1);
+            t.assert_true(ub.data->embd_state_row.empty());
+            t.assert_true(ub.data->embd_state_out_row.empty());
+        }
+    });
+}
+
+struct tmp_file_guard {
+    std::string path;
+
+    ~tmp_file_guard() {
+        if (!path.empty()) {
+            std::remove(path.c_str());
+        }
+    }
+};
+
+static bool write_tiny_cpu_gguf(const std::string & path, uint32_t n_vocab, uint32_t n_ctx_train) {
+    gguf_context_ptr gguf(gguf_init_empty());
+    gguf_set_val_str(gguf.get(), "general.architecture", "llama");
+    gguf_set_val_u32(gguf.get(), "general.file_type", 0u);
+    gguf_set_val_u32(gguf.get(), "llama.vocab_size", n_vocab);
+    gguf_set_val_u32(gguf.get(), "llama.context_length", n_ctx_train);
+    gguf_set_val_u32(gguf.get(), "llama.embedding_length", 4u);
+    gguf_set_val_u32(gguf.get(), "llama.feed_forward_length", 8u);
+    gguf_set_val_u32(gguf.get(), "llama.block_count", 1u);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count", 1u);
+    gguf_set_val_u32(gguf.get(), "llama.attention.head_count_kv", 1u);
+    gguf_set_val_f32(gguf.get(), "llama.attention.layer_norm_rms_epsilon", 1e-5f);
+    gguf_set_val_str(gguf.get(), "tokenizer.ggml.model", "none");
+
+    // 12 F32 tensors aligned to 32 bytes plus tensor overhead
+    const size_t ctx_mem = 64u * ggml_tensor_overhead() + 128u * 1024u;
+    ggml_context_ptr wctx(ggml_init({ ctx_mem, nullptr, false }));
+    if (!wctx) {
+        return false;
+    }
+
+    auto make_w = [&](const char * name, int64_t ne0, int64_t ne1, bool is_norm) {
+        ggml_tensor * w = (ne1 > 0)
+                ? ggml_new_tensor_2d(wctx.get(), GGML_TYPE_F32, ne0, ne1)
+                : ggml_new_tensor_1d(wctx.get(), GGML_TYPE_F32, ne0);
+        ggml_set_name(w, name);
+        float * data = ggml_get_data_f32(w);
+        const int64_t n = ggml_nelements(w);
+        size_t seed = 0;
+        for (const char * p = name; *p; ++p) {
+            seed = seed * 131u + (unsigned char) *p;
+        }
+        // non-harmonic frequencies prevent identical logits across vocab rows so top-k ranking is unambiguous
+        for (int64_t i = 0; i < n; ++i) {
+            data[i] = is_norm ? 1.0f : (0.23f * std::sin((float) (seed % 89u + (size_t) i + 1u) * 0.43f) + 0.07f * std::cos((float) (i + 3) * 0.19f));
+        }
+        gguf_add_tensor(gguf.get(), w);
+    };
+
+    make_w("token_embd.weight",         4, n_vocab, false);
+    make_w("output_norm.weight",        4,       0, true);
+    make_w("output.weight",             4, n_vocab, false);
+    make_w("blk.0.attn_norm.weight",    4,       0, true);
+    make_w("blk.0.attn_q.weight",       4,       4, false);
+    make_w("blk.0.attn_k.weight",       4,       4, false);
+    make_w("blk.0.attn_v.weight",       4,       4, false);
+    make_w("blk.0.attn_output.weight",  4,       4, false);
+    make_w("blk.0.ffn_norm.weight",     4,       0, true);
+    make_w("blk.0.ffn_gate.weight",     4,       8, false);
+    make_w("blk.0.ffn_down.weight",     8,       4, false);
+    make_w("blk.0.ffn_up.weight",       4,       8, false);
+
+    return gguf_write_to_file(gguf.get(), path.c_str(), false);
+}
+
+struct topk_case_entry {
+    llama_token  tok;
+    llama_pos    pos;
+    llama_seq_id seq_id;
+    bool         output;
+};
+
+static void verify_batch_topk_parity(
+        testing & t,
+        const std::string & label,
+        llama_model * model,
+        uint32_t n_vocab,
+        uint32_t top_k,
+        uint32_t n_ctx,
+        uint32_t n_batch,
+        uint32_t n_ubatch,
+        uint32_t n_seq_max,
+        bool kv_unified,
+        const std::vector<topk_case_entry> & entries) {
+    // Declare sampler chains before ctx_smp so chains outlive llama_context
+    std::vector<llama_sampler_ptr> chains;
+    std::vector<llama_sampler_seq_config> configs;
+    for (uint32_t s = 0; s < n_seq_max; ++s) {
+        llama_sampler * chain = llama_sampler_chain_init(llama_sampler_chain_default_params());
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k((int32_t) top_k));
+        chains.emplace_back(chain);
+        configs.push_back({ (llama_seq_id) s, chain });
+    }
+
+    llama_context_params cparams = llama_context_default_params();
+    cparams.n_ctx           = n_ctx;
+    cparams.n_batch         = n_batch;
+    cparams.n_ubatch        = n_ubatch;
+    cparams.n_seq_max       = n_seq_max;
+    cparams.kv_unified      = kv_unified;
+    cparams.n_threads       = 1;
+    cparams.n_threads_batch = 1;
+
+    llama_context_ptr ctx_ref(llama_init_from_model(model, cparams));
+    cparams.samplers   = configs.data();
+    cparams.n_samplers = configs.size();
+    llama_context_ptr ctx_smp(llama_init_from_model(model, cparams));
+    t.assert_true(label + ": contexts created", ctx_ref != nullptr && ctx_smp != nullptr);
+
+    auto run_entries = [&](llama_context * ctx) {
+        llama_batch_ext_ptr batch(llama_batch_ext_init(ctx));
+        for (const auto & e : entries) {
+            const int32_t idx = llama_batch_ext_add_token(batch.get(), e.seq_id, e.tok);
+            t.assert_true(label + ": add_token succeeded", idx >= 0);
+            t.assert_true(label + ": set_pos succeeded", llama_batch_ext_set_pos(batch.get(), idx, &e.pos));
+            t.assert_true(label + ": set_output_logits succeeded", llama_batch_ext_set_output_logits(batch.get(), idx, e.output));
+        }
+        return llama_process(ctx, LLAMA_PROCESS_TYPE_DECODE, batch.get());
+    };
+
+    t.assert_equal(label + ": reference decode ok", 0, run_entries(ctx_ref.get()));
+    t.assert_equal(label + ": sampled decode ok", 0, run_entries(ctx_smp.get()));
+
+    for (size_t i = 0; i < entries.size(); ++i) {
+        if (!entries[i].output) {
+            t.assert_true(label + ": non-output sampled logits null",
+                    llama_get_sampled_logits_ith(ctx_smp.get(), (int32_t) i) == nullptr);
+            t.assert_equal(label + ": non-output sampled logits count", 0u,
+                    llama_get_sampled_logits_count_ith(ctx_smp.get(), (int32_t) i));
+            t.assert_equal(label + ": non-output sampled cands count", 0u,
+                    llama_get_sampled_candidates_count_ith(ctx_smp.get(), (int32_t) i));
+            continue;
+        }
+
+        const float * ref_logits = llama_get_logits_ith(ctx_ref.get(), (int32_t) i);
+        t.assert_true(label + ": ref logits non-null", ref_logits != nullptr);
+
+        std::vector<std::pair<float, llama_token>> expected;
+        expected.reserve(n_vocab);
+        for (uint32_t v = 0; v < n_vocab; ++v) {
+            expected.emplace_back(ref_logits[v], (llama_token) v);
+        }
+        auto cmp_desc = [](const std::pair<float, llama_token> & a, const std::pair<float, llama_token> & b) {
+            if (a.first != b.first) {
+                return a.first > b.first;
+            }
+            return a.second < b.second;
+        };
+        std::sort(expected.begin(), expected.end(), cmp_desc);
+        t.assert_true(label + ": strict gap at top-k boundary", expected[top_k - 1].first > expected[top_k].first + 1e-6f);
+        expected.resize(top_k);
+
+        const uint32_t got_l_cnt = llama_get_sampled_logits_count_ith(ctx_smp.get(), (int32_t) i);
+        const uint32_t got_c_cnt = llama_get_sampled_candidates_count_ith(ctx_smp.get(), (int32_t) i);
+        const float * got_logits = llama_get_sampled_logits_ith(ctx_smp.get(), (int32_t) i);
+        const llama_token * got_cands = llama_get_sampled_candidates_ith(ctx_smp.get(), (int32_t) i);
+
+        t.assert_equal(label + ": sampled logits count", top_k, got_l_cnt);
+        t.assert_equal(label + ": sampled candidates count", top_k, got_c_cnt);
+        t.assert_true(label + ": sampled pointers non-null", got_logits != nullptr && got_cands != nullptr);
+
+        // ggml CPU top-k swaps elements [0] and [1], so sort returned top-k pairs before elementwise comparison
+        std::vector<std::pair<float, llama_token>> got;
+        got.reserve(got_l_cnt);
+        for (uint32_t j = 0; j < got_l_cnt; ++j) {
+            got.emplace_back(got_logits[j], got_cands[j]);
+        }
+        std::sort(got.begin(), got.end(), cmp_desc);
+
+        for (uint32_t j = 0; j < top_k; ++j) {
+            t.assert_equal(label + ": top-k candidate mismatch", expected[j].second, got[j].second);
+            t.assert_true(label + ": top-k logit mismatch", std::fabs(expected[j].first - got[j].first) <= 1e-5f);
+        }
+    }
+
+    t.assert_true(label + ": out-of-range sampled logits null",
+            llama_get_sampled_logits_ith(ctx_smp.get(), (int32_t) entries.size()) == nullptr);
+    t.assert_equal(label + ": out-of-range sampled logits count", 0u,
+            llama_get_sampled_logits_count_ith(ctx_smp.get(), (int32_t) entries.size()));
+    t.assert_equal(label + ": out-of-range sampled cands count", 0u,
+            llama_get_sampled_candidates_count_ith(ctx_smp.get(), (int32_t) entries.size()));
+}
+
+static void test_batch_topk_dma_and_reorder(testing & t) {
+    constexpr uint32_t n_vocab = 32;
+    constexpr uint32_t top_k   = 8;
+
+    const auto stamp = std::chrono::steady_clock::now().time_since_epoch().count();
+    tmp_file_guard tmp{ "/tmp/test_batch_alloc_topk_" + std::to_string(stamp) + ".gguf" };
+    t.assert_true("write tiny CPU gguf", write_tiny_cpu_gguf(tmp.path, n_vocab, 512));
+
+    llama_model_params mparams = llama_model_default_params();
+    mparams.n_gpu_layers = 0;
+    ggml_backend_dev_t cpu_dev = ggml_backend_dev_by_type(GGML_BACKEND_DEVICE_TYPE_CPU);
+    ggml_backend_dev_t devs[] = { cpu_dev, nullptr };
+    mparams.devices = cpu_dev ? devs : devs + 1;
+
+    llama_model_ptr model(llama_model_load_from_file(tmp.path.c_str(), mparams));
+    t.assert_true("load tiny CPU gguf", model != nullptr);
+
+    // 1. Single-ubatch coalesced stride DMA for n_outputs = 1, 3, 8 (including non-output tokens in batch)
+    verify_batch_topk_parity(t, "single_ubatch_out1", model.get(), n_vocab, top_k, 256, 16, 16, 1, true, {
+        { 1, 0, 0, true },
+    });
+    verify_batch_topk_parity(t, "single_ubatch_out3_sparse", model.get(), n_vocab, top_k, 256, 16, 16, 1, true, {
+        { 1, 0, 0, false },
+        { 2, 1, 0, true },
+        { 3, 2, 0, false },
+        { 4, 3, 0, true },
+        { 5, 4, 0, true },
+    });
+    verify_batch_topk_parity(t, "single_ubatch_out8", model.get(), n_vocab, top_k, 256, 16, 16, 1, true, {
+        {  1, 0, 0, true }, {  2, 1, 0, true }, {  3, 2, 0, true }, {  4, 3, 0, true },
+        {  5, 4, 0, true }, {  6, 5, 0, true }, {  7, 6, 0, true }, {  8, 7, 0, true },
+    });
+
+    // 2. Interleaved seq 0 / seq 1 with kv_unified=false triggers output_reorder()
+    verify_batch_topk_parity(t, "interleaved_output_reorder_full", model.get(), n_vocab, top_k, 512, 16, 16, 2, false, {
+        {  1, 0, 0, true }, {  2, 0, 1, true },
+        {  3, 1, 0, true }, {  4, 1, 1, true },
+        {  5, 2, 0, true }, {  6, 2, 1, true },
+    });
+    verify_batch_topk_parity(t, "interleaved_output_reorder_sparse", model.get(), n_vocab, top_k, 512, 16, 16, 2, false, {
+        {  1, 0, 0, true }, {  2, 0, 1, true },
+        {  3, 1, 0, false }, {  4, 1, 1, true },
+        {  5, 2, 0, true }, {  6, 2, 1, false },
+    });
+
+    // 3. Multi-ubatch fallback: n_ubatch = 2 with n_outputs = 4 > n_ubatch (single-seq and interleaved)
+    verify_batch_topk_parity(t, "multi_ubatch_fallback_seq0", model.get(), n_vocab, top_k, 256, 8, 2, 1, true, {
+        { 10, 0, 0, true },
+        { 11, 1, 0, true },
+        { 12, 2, 0, true },
+        { 13, 3, 0, true },
+    });
+    verify_batch_topk_parity(t, "multi_ubatch_fallback_interleaved", model.get(), n_vocab, top_k, 512, 8, 2, 2, false, {
+        { 14, 0, 0, true }, { 15, 0, 1, true },
+        { 16, 1, 0, true }, { 17, 1, 1, true },
+    });
+}
+
 int main(int argc, char ** argv) {
     testing t;
 
@@ -1195,6 +1707,8 @@ int main(int argc, char ** argv) {
         t.set_filter(argv[1]);
     }
 
+    llama_backend_init();
+
     t.test("init",           test_init);
     t.test("content_types",  test_content_types);
     t.test("mixed",          test_mixed);
@@ -1203,6 +1717,10 @@ int main(int argc, char ** argv) {
     t.test("keep_tail",      test_keep_tail);
     t.test("mrope",          test_mrope);
     t.test("mtp_embd_width", test_mtp_embd_width);
+    t.test("state_rows",     test_state_rows);
+    t.test("batch_topk_dma_and_reorder", test_batch_topk_dma_and_reorder);
 
-    return t.summary();
+    const int res = t.summary();
+    llama_backend_free();
+    return res;
 }

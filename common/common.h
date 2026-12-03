@@ -20,6 +20,8 @@
 #include <filesystem>
 #include <fstream>
 #include <cstdio>
+#include <memory>
+#include <mutex>
 
 #if defined(_WIN32) && !defined(_WIN32_WINNT)
 #define _WIN32_WINNT 0x0A00
@@ -188,6 +190,13 @@ enum common_speculative_type {
     COMMON_SPECULATIVE_TYPE_NGRAM_MOD,
     COMMON_SPECULATIVE_TYPE_NGRAM_CACHE,    // self-speculative decoding with 3-level n-gram cache
     COMMON_SPECULATIVE_TYPE_COUNT           // number of types, unknown type
+};
+
+enum common_speculative_tree_strategy {
+    COMMON_SPECULATIVE_TREE_NONE = 0,     // linear drafting
+    COMMON_SPECULATIVE_TREE_ADAPT_ROOT,   // tree2: fork at root only when uncertain
+    COMMON_SPECULATIVE_TREE_ADAPT_ANY,    // tree2: adaptive single fork at first uncertain step
+    COMMON_SPECULATIVE_TREE_BEST_FIRST,   // tree3: best-first expansion up to 3 leaves
 };
 
 // Grammar type enumeration
@@ -406,6 +415,16 @@ struct common_params_speculative {
 
     common_params_speculative_ngram_cache ngram_cache;
 
+    enum common_speculative_tree_strategy tree_strategy = COMMON_SPECULATIVE_TREE_BEST_FIRST;
+    int32_t tree_max_branches = 3;
+    int32_t tree_verify_max   = 8;
+    float   tree_p_min        = 0.12f;
+    float   tree_fork_p0_max  = 0.75f;
+    float   tree_fork_p1_min  = 0.12f;
+    float   tree_branch_p_min = 0.30f;
+    float   tree_linear_p_min = 0.35f;
+    bool    draft_n_max_explicit = false;
+
     bool has_dft() const {
         return !draft.mparams.empty();
     }
@@ -481,6 +500,7 @@ struct common_params {
     int32_t n_keep                =     0; // number of tokens to keep from initial prompt
     int32_t n_chunks              =    -1; // max number of chunks to process (-1 = unlimited)
     int32_t n_parallel            =     1; // number of parallel sequences to decode
+    int32_t n_seq_max_override    =     0; // 0 = use n_parallel; >0 overrides cparams.n_seq_max only
     int32_t n_sequences           =     1; // number of sequences to decode
     int32_t n_outputs_max         =     0; // max outputs in a batch (0 = n_batch)
     int32_t n_outputs_max_per_seq =     1; // max outputs per sequence
@@ -1125,6 +1145,7 @@ struct common_batch {
         int32_t      decision_group = 0; // see llama_batch_ext_set_decision_group()
         int32_t      embd_row = -1; // see add_embd_row(), -1 if none
         int32_t      state_row = -1; // see set_embd_state_row(), -1 if none
+        int32_t      state_out_row = -1; // see set_embd_state_out_row(), -1 if none
     };
 
     std::vector<token> tokens; // mirror of the entries, tokens[i] describes batch index i
@@ -1165,6 +1186,9 @@ struct common_batch {
 
     // the state of entry idx is row `row` of the h_nextn device buffer of the state source context, see llama_set_ctx_state_src()
     bool set_embd_state_row(int32_t idx, int32_t row);
+
+    // write the nextn state of entry idx to row `row` of the h_nextn device buffer of the state destination context, see llama_set_ctx_state_dst()
+    bool set_embd_state_out_row(int32_t idx, int32_t row);
 
     // add an embedding-only entry (no token id)
     // pos points to n_pos positions
@@ -1338,17 +1362,124 @@ struct common_no_init_allocator : std::allocator<T> {
 // sequence state data, filled by llama_state_seq_get_data_ext()
 using common_state_data = std::vector<uint8_t, common_no_init_allocator<uint8_t>>;
 
+struct common_ckpt_update_stats {
+    bool   pinned        = false;
+    bool   pool_hit      = false;
+    bool   staged        = false;
+    bool   tier_upgraded = false;
+    double t_alloc_ms    = 0.0;
+    double t_d2h_ms      = 0.0;
+};
+
+struct common_prompt_checkpoint;
+
+class common_ckpt_buffer_pool : public std::enable_shared_from_this<common_ckpt_buffer_pool> {
+public:
+    explicit common_ckpt_buffer_pool(ggml_backend_buffer_type_t host_buft, size_t max_pageable_buffers = 32);
+    ~common_ckpt_buffer_pool();
+
+    common_ckpt_buffer_pool(const common_ckpt_buffer_pool &) = delete;
+    common_ckpt_buffer_pool & operator=(const common_ckpt_buffer_pool &) = delete;
+
+    // Pre-allocate and pre-fault at most 1 standby Tier-1 buffer when idle on main thread.
+    bool ensure_standby_pinned(size_t needed = 0);
+
+    void   record_ckpt_bytes(size_t bytes);
+    size_t get_last_ckpt_bytes() const;
+
+    void drain();
+
+    size_t get_max_pinned_bytes() const;
+    size_t get_pinned_bytes_used() const;
+    bool   has_pinned_support() const;
+
+    static void demote_checkpoint(common_prompt_checkpoint & ckpt);
+    static void demote_checkpoint(const std::shared_ptr<const common_prompt_checkpoint> & ckpt);
+
+private:
+    friend class common_state_buffer;
+    friend struct common_prompt_checkpoint;
+
+    struct pinned_entry {
+        ggml_backend_buffer_t buf = nullptr;
+        size_t cap = 0;
+    };
+
+    pinned_entry      acquire_pinned(size_t needed, bool & pool_hit);
+    void              release_pinned(ggml_backend_buffer_t buf, size_t cap) noexcept;
+    void              free_pinned_direct(ggml_backend_buffer_t buf, size_t cap) noexcept;
+
+    common_state_data acquire_pageable(size_t needed, bool & pool_hit);
+    void              release_pageable(common_state_data && data) noexcept;
+
+    void *            acquire_staging(size_t needed);
+
+    ggml_backend_buffer_type_t host_buft = nullptr;
+    size_t max_pinned_bytes        = 0;
+    size_t max_single_pinned_bytes = 0;
+    size_t max_pageable_buffers    = 0;
+
+    mutable std::mutex mtx;
+    size_t pinned_bytes_used = 0;
+    size_t last_ckpt_bytes   = 0;
+    std::vector<pinned_entry>      pinned_free;
+    std::vector<common_state_data> pageable_free;
+
+    ggml_backend_buffer_t staging_buf = nullptr;
+    size_t                staging_cap = 0;
+};
+
+class common_state_buffer {
+public:
+    common_state_buffer() = default;
+    ~common_state_buffer();
+
+    common_state_buffer(common_state_buffer && other) noexcept;
+    common_state_buffer & operator=(common_state_buffer && other) noexcept;
+
+    common_state_buffer(const common_state_buffer &) = delete;
+    common_state_buffer & operator=(const common_state_buffer &) = delete;
+
+    size_t size() const noexcept;
+    bool   empty() const noexcept;
+    size_t capacity() const noexcept;
+    bool   is_pinned() const noexcept;
+
+    uint8_t *       data() noexcept;
+    const uint8_t * data() const noexcept;
+
+    void clear() noexcept;
+    void resize(size_t n);
+    void release_to_pool() noexcept;
+    void demote_to_pageable();
+
+private:
+    friend struct common_prompt_checkpoint;
+
+    void prepare_for_write(
+            size_t n,
+            const std::shared_ptr<common_ckpt_buffer_pool> & pool,
+            common_ckpt_update_stats & stats);
+
+    ggml_backend_buffer_t                  pinned_buf    = nullptr;
+    common_state_data                      pageable;
+    size_t                                 logical_size  = 0;
+    size_t                                 cap           = 0;
+    bool                                   is_pinned_mem = false;
+    std::weak_ptr<common_ckpt_buffer_pool> pool_weak;
+};
+
 struct common_prompt_checkpoint {
-    int64_t n_tokens;
+    int64_t n_tokens = 0;
 
     // (optional) id of the task that created the checkpoint
     int id_task = -1;
 
-    llama_pos pos_min;
-    llama_pos pos_max;
+    llama_pos pos_min = 0;
+    llama_pos pos_max = 0;
 
-    common_state_data data_tgt;
-    common_state_data data_dft;
+    common_state_buffer data_tgt;
+    common_state_data   data_dft;
 
     // (optional) speculative-decoding implementation state stashed with the checkpoint
     // (e.g. eagle3's deferred-boundary g_embd row)
@@ -1367,7 +1498,9 @@ struct common_prompt_checkpoint {
     void update_tgt(
             llama_context * ctx,
             llama_seq_id seq_id,
-            llama_state_seq_flags flags);
+            llama_state_seq_flags flags,
+            const std::shared_ptr<common_ckpt_buffer_pool> & pool = nullptr,
+            common_ckpt_update_stats * stats = nullptr);
 
     void update_dft(
             llama_context * ctx,

@@ -14,6 +14,7 @@
 #include <cstring>
 #include <random>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 // the ring buffer works similarly to std::deque, but with a fixed capacity
@@ -633,6 +634,64 @@ struct llama_sampler * common_sampler_get(const struct common_sampler * gsmpl) {
     return gsmpl->chain;
 }
 
+int32_t common_sampler_backend_topk(const struct common_sampler * gsmpl) {
+    if (!gsmpl || !gsmpl->chain || gsmpl->grmr != nullptr || gsmpl->rbudget != nullptr) {
+        return 0;
+    }
+
+    const auto & p = gsmpl->params;
+    if (p.mirostat != 0 || !p.logit_bias.empty()) {
+        return 0;
+    }
+
+    const int32_t n_chain = llama_sampler_chain_n(gsmpl->chain);
+    for (int32_t i = 0; i < n_chain; ++i) {
+        const auto * s = llama_sampler_chain_get(gsmpl->chain, i);
+        const char * name = s ? llama_sampler_name(s) : nullptr;
+        if (name && std::strcmp(name, "logit-bias") == 0) {
+            return 0;
+        }
+    }
+
+    for (const auto cnstr : p.samplers) {
+        if (cnstr == COMMON_SAMPLER_TYPE_ADAPTIVE_P || cnstr == COMMON_SAMPLER_TYPE_INFILL) {
+            return 0;
+        }
+    }
+
+    const bool penalties_active = std::max(p.penalty_last_n, 0) != 0 &&
+        (p.penalty_repeat != 1.0f || p.penalty_freq != 0.0f || p.penalty_present != 0.0f);
+    const bool dry_active = p.dry_multiplier != 0.0f && p.dry_base >= 1.0f && std::max(p.dry_penalty_last_n, 0) != 0;
+    if (penalties_active || dry_active || p.top_n_sigma > 0.0f) {
+        return 0;
+    }
+
+    const bool greedy_chain = p.n_probs == 0 && !p.samplers.empty() &&
+        ((p.samplers.back() == COMMON_SAMPLER_TYPE_TEMPERATURE && p.temp == 0.0f && p.dynatemp_range == 0.0f) ||
+         (p.samplers.back() == COMMON_SAMPLER_TYPE_TOP_K && p.top_k == 1));
+    if (greedy_chain && p.xtc_probability == 0.0f && (p.typ_p >= 1.0f || p.typ_p <= 0.0f)) {
+        return 1;
+    }
+
+    for (const auto cnstr : p.samplers) {
+        if (cnstr == COMMON_SAMPLER_TYPE_TOP_K) {
+            if (p.top_k > 0 && p.top_k <= 256 && p.n_probs <= p.top_k) {
+                return p.top_k;
+            }
+            return 0;
+        }
+        if ((cnstr == COMMON_SAMPLER_TYPE_TOP_P       && p.top_p < 1.0f) ||
+            (cnstr == COMMON_SAMPLER_TYPE_MIN_P       && p.min_p > 0.0f) ||
+            (cnstr == COMMON_SAMPLER_TYPE_TYPICAL_P   && p.typ_p > 0.0f && p.typ_p < 1.0f) ||
+            (cnstr == COMMON_SAMPLER_TYPE_XTC         && p.xtc_probability > 0.0f) ||
+            (cnstr == COMMON_SAMPLER_TYPE_TEMPERATURE && p.dynatemp_range > 0.0f)) {
+            return 0;
+        }
+    }
+
+    return 0;
+}
+
 llama_token common_sampler_sample(struct common_sampler * gsmpl, struct llama_context * ctx, int idx, bool grammar_first) {
     llama_synchronize(ctx);
 
@@ -831,11 +890,34 @@ std::vector<llama_token> common_sampler_sample_and_accept_n_rejection(struct com
         // rejected: tokens outside q's support keep all of p
         residual.clear();
         float sum = 0.0f;
-        for (size_t k = 0; k < cur_p->size; ++k) {
-            const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
-            if (r > 0.0f) {
-                residual.push_back({ cur_p->data[k].id, 0.0f, r });
-                sum += r;
+        if (cur_p->size > 256 && q.size() > 16) {
+            std::vector<std::pair<llama_token, float>> q_sorted;
+            q_sorted.reserve(q.size());
+            for (const auto & td : q) {
+                q_sorted.emplace_back(td.id, td.p);
+            }
+            std::stable_sort(q_sorted.begin(), q_sorted.end(), [](const auto & a, const auto & b) {
+                return a.first < b.first;
+            });
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const llama_token tid = cur_p->data[k].id;
+                auto it = std::lower_bound(q_sorted.begin(), q_sorted.end(), tid, [](const auto & a, llama_token id) {
+                    return a.first < id;
+                });
+                const float q_p = (it != q_sorted.end() && it->first == tid) ? it->second : 0.0f;
+                const float r = p_of(k) - q_p;
+                if (r > 0.0f) {
+                    residual.push_back({ tid, 0.0f, r });
+                    sum += r;
+                }
+            }
+        } else {
+            for (size_t k = 0; k < cur_p->size; ++k) {
+                const float r = p_of(k) - prob_of(q.data(), q.size(), cur_p->data[k].id);
+                if (r > 0.0f) {
+                    residual.push_back({ cur_p->data[k].id, 0.0f, r });
+                    sum += r;
+                }
             }
         }
 

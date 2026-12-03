@@ -3,6 +3,9 @@
 #include "llama.h"
 #include "common.h"
 
+#include <functional>
+#include <vector>
+
 struct common_speculative;
 
 // comma separated list the provided types
@@ -53,6 +56,50 @@ common_speculative * common_speculative_init(common_params_speculative & params,
 
 void common_speculative_free(common_speculative * spec);
 
+struct common_speculative_tree_node {
+    llama_token tok         = LLAMA_TOKEN_NULL;
+    int32_t     parent      = -1;      // -1 for root (node 0)
+    int32_t     depth       = 0;       // 0 for root, 1..max_draft for draft nodes
+    float       step_p      = 1.0f;    // conditional probability p(tok | parent) from draft logits
+    float       cum_p       = 1.0f;    // cumulative path probability from root
+    uint32_t    seq_mask    = 0;       // bitmask of branch seq_ids [0..max_branches-1]
+    int32_t     primary_seq = 0;       // lowest set seq_id in seq_mask
+};
+
+struct common_speculative_tree {
+    std::vector<common_speculative_tree_node> nodes; // node 0 = root (id_last)
+    int32_t max_branches = 1;                        // 1..3 active branches in this tree
+    int32_t n_dft_steps  = 0;                        // frontier steps executed
+};
+
+struct common_speculative_tree_cand {
+    llama_token tok = LLAMA_TOKEN_NULL;
+    float       p   = 0.0f;
+};
+
+using common_speculative_tree_eval_fn = std::function<bool(
+    const std::vector<int32_t> & frontier,
+    int32_t step,
+    std::vector<std::vector<common_speculative_tree_cand>> & out_top)>;
+
+// build a speculative draft tree using a caller-supplied frontier evaluator
+bool common_speculative_build_tree(
+    enum common_speculative_tree_strategy strategy,
+    llama_token root_tok,
+    int32_t max_draft,
+    int32_t n_min,
+    int32_t eff_branches,
+    float tree_p_min,
+    float tree_fork_p0_max,
+    float tree_fork_p1_min,
+    float tree_branch_p_min,
+    float tree_linear_p_min,
+    const common_speculative_tree_eval_fn & eval_fn,
+    common_speculative_tree & out_tree,
+    std::vector<int32_t> * out_in_h_rows = nullptr,
+    int32_t root_h_row = 0,
+    const int32_t (*scratch_bank)[3] = nullptr);
+
 struct common_speculative_draft_params {
     // this flag is used to chain the drafts through all the available implementations
     // after the first successful draft from an implementation, we set it
@@ -79,9 +126,20 @@ struct common_speculative_draft_params {
     // the target's temp and seed, read only when the drafter samples probabilistically
     float    temp = 1.0f;
     uint32_t seed = LLAMA_DEFAULT_SEED;
+
+    // generated draft tree when tree MTP is active; nullptr uses linear result
+    struct common_speculative_tree * result_tree = nullptr;
+
+    // target filters for probabilistic draft alignment (0/1.0/0.0 = disabled)
+    int32_t top_k = 0;
+    float   top_p = 1.0f;
+    float   min_p = 0.0f;
 };
 
 common_speculative_draft_params & common_speculative_get_draft_params(common_speculative * spec, llama_seq_id seq_id);
+
+// return true if any active speculative implementation reads the full prompt tokens during drafting
+bool common_speculative_needs_prompt(const common_speculative * spec);
 
 // optionally call once at the beginning of a new generation
 void common_speculative_begin(common_speculative * spec, llama_seq_id seq_id, const llama_tokens & prompt);
@@ -94,6 +152,12 @@ void common_speculative_draft(common_speculative * spec);
 
 // informs the speculative context that n_accepted tokens were accepted by the target model
 void common_speculative_accept(common_speculative * spec, llama_seq_id, uint16_t n_accepted);
+
+// update device state row after tree verification without trimming shared KV
+void common_speculative_accept_tree(struct common_speculative * spec, llama_seq_id seq_id, int32_t win_verify_row);
+
+void common_speculative_set_tree_enabled(struct common_speculative * spec, bool enabled);
+bool common_speculative_is_tree_enabled(const struct common_speculative * spec);
 
 // (optional) get/set internal state
 bool common_speculative_get_state(common_speculative * spec, llama_seq_id seq_id, std::vector<uint8_t> & data);

@@ -375,6 +375,32 @@ static void unary_gated_op_flat_kernel(const T * x, const T * g, T * dst, const 
     }
 }
 
+template<typename F>
+static void unary_gated_op_flat_vec4_kernel(
+        const float * x, const float * g, float * dst,
+        const uint64_t n_vec, const uint64_t tail,
+        const sycl::nd_item<1> & item_ct1, F func) {
+    const sycl::float4 * xv_ptr = reinterpret_cast<const sycl::float4 *>(x);
+    const sycl::float4 * gv_ptr = reinterpret_cast<const sycl::float4 *>(g);
+    sycl::float4 *       dv_ptr = reinterpret_cast<sycl::float4 *>(dst);
+
+    SYCL_GLOBAL_ID_LOOP(n_vec, item_ct1) {
+        const sycl::float4 xv = xv_ptr[i];
+        const sycl::float4 gv = gv_ptr[i];
+        const sycl::float4 dv(func(xv.x()) * gv.x(),
+                              func(xv.y()) * gv.y(),
+                              func(xv.z()) * gv.z(),
+                              func(xv.w()) * gv.w());
+        dv_ptr[i] = dv;
+    }
+
+    const uint64_t gid = item_ct1.get_global_id(0);
+    if (gid < tail) {
+        const uint64_t ti = n_vec * 4 + gid;
+        dst[ti] = func(x[ti]) * g[ti];
+    }
+}
+
 template<typename T, typename F>
 static void unary_gated_op_generic_kernel(
         const T * x,
@@ -691,6 +717,25 @@ static inline void ggml_sycl_op_unary_gated(
             // o0 == n and o1 == n make the index math the identity, so index flat
             // note: not ggml_is_contiguous - a fused [gate|up] src0 is contiguous with o0 == 2n
             if (o0 == n && o1 == n) {
+                using T = std::remove_const_t<std::remove_pointer_t<decltype(x_ptr)>>;
+                if constexpr (std::is_same_v<T, float>) {
+                    const bool can_vec4 = (k >= 4) &&
+                        ((reinterpret_cast<uintptr_t>(x_ptr)   & 15) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(g_ptr)   & 15) == 0) &&
+                        ((reinterpret_cast<uintptr_t>(dst_ptr) & 15) == 0);
+                    if (can_vec4) {
+                        const uint64_t n_vec = k / 4;
+                        const uint64_t tail  = k - n_vec * 4;
+                        const uint32_t vec_blocks = (uint32_t) ceil_div(n_vec, SYCL_GLU_BLOCK_SIZE);
+                        const sycl::nd_range<1> vec_range(vec_blocks * sycl::range<1>(SYCL_GLU_BLOCK_SIZE),
+                                                          sycl::range<1>(SYCL_GLU_BLOCK_SIZE));
+                        main_stream->parallel_for(vec_range,
+                            [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
+                                unary_gated_op_flat_vec4_kernel(x_ptr, g_ptr, dst_ptr, n_vec, tail, item_ct1, func);
+                            });
+                        return;
+                    }
+                }
                 main_stream->parallel_for(launch_range,
                     [=](sycl::nd_item<1> item_ct1) [[sycl::reqd_sub_group_size(WARP_SIZE)]] {
                         unary_gated_op_flat_kernel(x_ptr, g_ptr, dst_ptr, k, item_ct1, func);

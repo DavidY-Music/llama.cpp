@@ -13,7 +13,10 @@
 #ifndef GGML_SYCL_COMMON_HPP
 #define GGML_SYCL_COMMON_HPP
 
+#include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <limits>
@@ -273,7 +276,8 @@ static inline bool ggml_sycl_xmx_supports_arch(gpu_arch arch) {
 
 // fewest columns for which the XMX kernel is faster than the other kernels
 static inline int ggml_sycl_xmx_min_cols(ggml_type type) {
-    return type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ? 1 : 2;
+    return (type == GGML_TYPE_Q2_K || type == GGML_TYPE_Q3_K || type == GGML_TYPE_Q4_K ||
+            type == GGML_TYPE_Q6_K || type == GGML_TYPE_Q8_0) ? 1 : 2;
 }
 
 static int g_all_sycl_device_count = -1;
@@ -483,6 +487,12 @@ struct ggml_sycl_graph {
     // result of check_graph_compatibility() and the uid it was made for
     bool     compatible     = false;
     uint64_t compatible_uid = 0;
+
+    // tracks unmaterialized br_meta state across reuses of the same graph uid
+    uint64_t         br_mask_sig             = 0;
+    uint64_t         fa_node_indices_uid     = 0;
+    int              fa_node_indices_n_nodes = 0;
+    std::vector<int> fa_node_indices;
 };
 
 static_assert(std::is_trivial<ggml_sycl_graph::node_properties>::value, "node_properties must be trivial");
@@ -494,8 +504,86 @@ struct sdpa_partition {
     std::vector<dnnl::graph::logical_tensor> ins;
     dnnl::graph::logical_tensor              out;
     size_t id_q = 0, id_k = 0, id_v = 0, id_scale = 0, id_mask = 0;
+    size_t id_kv_len = 0, id_q_len = 0, id_ninf = 0;
     bool   has_mask = false;
+    bool   is_causal_br = false;
+    bool   use_host_scale = false;
     bool   ok = false;
+};
+
+struct dnnl_matmul_cache_key {
+    dnnl_engine_t eng = nullptr;
+    int m = 0;
+    int n = 0;
+    int k = 0;
+    int at = 0;
+    int bt = 0;
+    int ct = 0;
+    dnnl_dim_t stra0 = 0;
+    dnnl_dim_t stra1 = 0;
+    dnnl_dim_t stra2 = 0;
+    dnnl_dim_t strb0 = 0;
+    dnnl_dim_t strb1 = 0;
+    dnnl_dim_t strb2 = 0;
+    dnnl_dim_t batches_a = 0;
+    dnnl_dim_t batches_b = 0;
+    int post_op_kind = 0; // 0 = none, 1 = eltwise, 2 = binary_mul
+    int elt_alg = 0;
+    uint32_t alpha_bits = 0;
+    uint32_t beta_bits = 0;
+    int bin_dt = 0;
+
+    bool operator==(const dnnl_matmul_cache_key & o) const {
+        return eng == o.eng && m == o.m && n == o.n && k == o.k &&
+               at == o.at && bt == o.bt && ct == o.ct &&
+               stra0 == o.stra0 && stra1 == o.stra1 && stra2 == o.stra2 &&
+               strb0 == o.strb0 && strb1 == o.strb1 && strb2 == o.strb2 &&
+               batches_a == o.batches_a && batches_b == o.batches_b &&
+               post_op_kind == o.post_op_kind && elt_alg == o.elt_alg &&
+               alpha_bits == o.alpha_bits && beta_bits == o.beta_bits &&
+               bin_dt == o.bin_dt;
+    }
+};
+
+struct dnnl_matmul_cache_hash {
+    template <typename T>
+    static void combine(size_t & seed, const T & v) {
+        seed ^= std::hash<T>{}(v) + 0x9e3779b97f4a7c15ULL + (seed << 6) + (seed >> 2);
+    }
+
+    size_t operator()(const dnnl_matmul_cache_key & k) const {
+        size_t seed = 0;
+        combine(seed, k.eng);
+        combine(seed, k.m);
+        combine(seed, k.n);
+        combine(seed, k.k);
+        combine(seed, k.at);
+        combine(seed, k.bt);
+        combine(seed, k.ct);
+        combine(seed, k.stra0);
+        combine(seed, k.stra1);
+        combine(seed, k.stra2);
+        combine(seed, k.strb0);
+        combine(seed, k.strb1);
+        combine(seed, k.strb2);
+        combine(seed, k.batches_a);
+        combine(seed, k.batches_b);
+        combine(seed, k.post_op_kind);
+        combine(seed, k.elt_alg);
+        combine(seed, k.alpha_bits);
+        combine(seed, k.beta_bits);
+        combine(seed, k.bin_dt);
+        return seed;
+    }
+};
+
+struct dnnl_matmul_cache_entry {
+    dnnl::memory::desc           a_md;
+    dnnl::memory::desc           b_md;
+    dnnl::memory::desc           c_md;
+    dnnl::memory::desc           bin_md;
+    dnnl::matmul::primitive_desc pd;
+    dnnl::matmul                 prim;
 };
 #endif
 
@@ -506,10 +594,274 @@ struct ggml_backend_sycl_context {
 
     queue_ptr qptrs[GGML_SYCL_MAX_DEVICES][GGML_SYCL_MAX_STREAMS] = { { nullptr } };
 
+    static constexpr size_t SYCL_SRC1_F16_CACHE_MAX_BYTES  = 32ULL * 1024 * 1024; // 32 MiB
+    static constexpr size_t SYCL_SRC1_Q8_1_CACHE_MAX_BYTES =  2ULL * 1024 * 1024; // 2 MiB
+    static constexpr size_t SYCL_DNNL_MATMUL_CACHE_MAX_ENTRIES = 512;
+
+    struct src1_f16_cache_t {
+        sycl::half * ptr       = nullptr;
+        size_t       cap_bytes = 0;
+        const void * src_ptr   = nullptr;
+        size_t       src_bytes = 0;
+        size_t       n_elems   = 0;
+        ggml_type    src_type  = GGML_TYPE_COUNT;
+        bool         valid     = false;
+
+        const ggml_tensor * pending_dst       = nullptr;
+        sycl::half *        pending_f16       = nullptr;
+        bool                pending_populated = false;
+
+        const void * inplace_f16_src_ptr = nullptr;
+        size_t       inplace_f16_n_elems = 0;
+        size_t       inplace_f16_bytes   = 0;
+        bool         inplace_f16_valid   = false;
+    };
+    src1_f16_cache_t src1_f16_cache;
+
+    struct src1_q8_1_cache_t {
+        void *              ptr                 = nullptr;
+        size_t              cap_bytes           = 0;
+        const void *        src_ptr             = nullptr;
+        size_t              src_bytes           = 0;
+        int64_t             ne00                = 0;
+        int64_t             ne11                = 0;
+        int64_t             padded_cols         = 0;
+        bool                valid               = false;
+
+        const ggml_tensor * pending_dst         = nullptr;
+        int64_t             pending_ne00        = 0;
+        int64_t             pending_ne11        = 0;
+        int64_t             pending_padded_cols = 0;
+        bool                pending_populated   = false;
+    };
+    src1_q8_1_cache_t src1_q8_1_cache;
+    bool use_sycl_graph = false;
+
     explicit ggml_backend_sycl_context(int device) :
         device(device),
         name(GGML_SYCL_NAME + std::to_string(device)) {
         opt_feature = ggml_sycl_info().devices[device].opt_feature;
+    }
+
+    ~ggml_backend_sycl_context() {
+        try {
+            bool has_active_stream = false;
+            for (int s = 0; s < GGML_SYCL_MAX_STREAMS; ++s) {
+                if (qptrs[device][s] != nullptr) {
+                    has_active_stream = true;
+                    qptrs[device][s]->wait();
+                }
+            }
+            const bool need_free = src1_f16_cache.ptr != nullptr || src1_q8_1_cache.ptr != nullptr;
+            queue_ptr q = nullptr;
+            if (has_active_stream || need_free) {
+                ggml_sycl_set_device(device);
+                q = stream();
+                q->wait();
+            }
+#ifdef GGML_SYCL_GRAPH
+            // release captured graphs before freeing cached buffers outliving graphs
+            sycl_graphs.clear();
+#endif
+#if GGML_SYCL_DNNL
+            matmul_cache.clear();
+            sdpa_partitions.clear();
+            stream_map.clear();
+            engine_map.clear();
+#endif
+            if (q != nullptr && src1_f16_cache.ptr != nullptr) {
+                ggml_sycl_free_device(src1_f16_cache.ptr, *q);
+            }
+            if (q != nullptr && src1_q8_1_cache.ptr != nullptr) {
+                ggml_sycl_free_device(src1_q8_1_cache.ptr, *q);
+            }
+        } catch (...) {
+        }
+        src1_f16_cache.ptr       = nullptr;
+        src1_f16_cache.cap_bytes = 0;
+        invalidate_src1_f16_cache();
+        src1_q8_1_cache.ptr       = nullptr;
+        src1_q8_1_cache.cap_bytes = 0;
+        invalidate_src1_q8_1_cache();
+    }
+
+    static size_t tensor_span_bytes(const ggml_tensor * t) {
+        const size_t bs      = ggml_blck_size(t->type);
+        const size_t ts      = ggml_type_size(t->type);
+        const size_t n0_blks = (size_t) t->ne[0] / bs;
+        size_t       span    = ts;
+        if (n0_blks > 0 && t->ne[1] > 0 && t->ne[2] > 0 && t->ne[3] > 0) {
+            span += (n0_blks - 1) * t->nb[0]
+                  + (size_t) (t->ne[1] - 1) * t->nb[1]
+                  + (size_t) (t->ne[2] - 1) * t->nb[2]
+                  + (size_t) (t->ne[3] - 1) * t->nb[3];
+        }
+        return std::max(ggml_nbytes(t), span);
+    }
+
+    static bool ranges_overlap(const void * a, size_t a_bytes, const void * b, size_t b_bytes) {
+        const uintptr_t a_lo = reinterpret_cast<uintptr_t>(a);
+        const uintptr_t a_hi = a_lo + a_bytes;
+        const uintptr_t b_lo = reinterpret_cast<uintptr_t>(b);
+        const uintptr_t b_hi = b_lo + b_bytes;
+        return a_lo < b_hi && b_lo < a_hi;
+    }
+
+    sycl::half * try_claim_pending_src1_f16(const ggml_tensor * dst, size_t n_elems) const {
+        const size_t need_bytes = n_elems * sizeof(sycl::half);
+        if (dst == nullptr || src1_f16_cache.pending_dst != dst ||
+            src1_f16_cache.pending_f16 == nullptr || src1_f16_cache.cap_bytes < need_bytes) {
+            return nullptr;
+        }
+        return src1_f16_cache.pending_f16;
+    }
+
+    void mark_pending_src1_f16_populated(const ggml_tensor * dst, size_t n_elems) {
+        const size_t need_bytes = n_elems * sizeof(sycl::half);
+        if (dst == nullptr || src1_f16_cache.pending_dst != dst ||
+            src1_f16_cache.pending_f16 == nullptr || src1_f16_cache.cap_bytes < need_bytes) {
+            return;
+        }
+        src1_f16_cache.src_ptr           = dst->data;
+        src1_f16_cache.src_bytes         = ggml_nbytes(dst);
+        src1_f16_cache.n_elems           = n_elems;
+        src1_f16_cache.src_type          = dst->type;
+        src1_f16_cache.valid             = true;
+        src1_f16_cache.pending_populated = true;
+    }
+
+    void invalidate_src1_f16_cache() {
+        src1_f16_cache.valid               = false;
+        src1_f16_cache.pending_dst         = nullptr;
+        src1_f16_cache.pending_f16         = nullptr;
+        src1_f16_cache.pending_populated   = false;
+        src1_f16_cache.inplace_f16_valid   = false;
+        src1_f16_cache.inplace_f16_src_ptr = nullptr;
+        src1_f16_cache.inplace_f16_n_elems = 0;
+        src1_f16_cache.inplace_f16_bytes   = 0;
+    }
+
+    void invalidate_src1_f16_buf_cache_if_overlaps(const void * ptr, size_t bytes) {
+        if (!src1_f16_cache.valid || ptr == nullptr || bytes == 0) {
+            return;
+        }
+        if (ranges_overlap(ptr, bytes, src1_f16_cache.src_ptr, src1_f16_cache.src_bytes)) {
+            src1_f16_cache.valid = false;
+        }
+    }
+
+    void invalidate_src1_f16_buf_cache_if_overlaps(const ggml_tensor * t) {
+        if (!src1_f16_cache.valid || t == nullptr || t->data == nullptr) {
+            return;
+        }
+        invalidate_src1_f16_buf_cache_if_overlaps(t->data, tensor_span_bytes(t));
+    }
+
+    void invalidate_src1_inplace_f16_cache_if_overlaps(const void * ptr, size_t bytes) {
+        if (!src1_f16_cache.inplace_f16_valid || ptr == nullptr || bytes == 0) {
+            return;
+        }
+        if (ranges_overlap(ptr, bytes, src1_f16_cache.inplace_f16_src_ptr, src1_f16_cache.inplace_f16_bytes)) {
+            src1_f16_cache.inplace_f16_valid = false;
+        }
+    }
+
+    void invalidate_src1_inplace_f16_cache_if_overlaps(const ggml_tensor * t) {
+        if (!src1_f16_cache.inplace_f16_valid || t == nullptr || t->data == nullptr) {
+            return;
+        }
+        invalidate_src1_inplace_f16_cache_if_overlaps(t->data, tensor_span_bytes(t));
+    }
+
+    void invalidate_src1_f16_cache_if_overlaps(const void * ptr, size_t bytes) {
+        invalidate_src1_f16_buf_cache_if_overlaps(ptr, bytes);
+        invalidate_src1_inplace_f16_cache_if_overlaps(ptr, bytes);
+    }
+
+    void invalidate_src1_f16_cache_if_overlaps(const ggml_tensor * t) {
+        if ((!src1_f16_cache.valid && !src1_f16_cache.inplace_f16_valid) ||
+            t == nullptr || t->data == nullptr) {
+            return;
+        }
+        invalidate_src1_f16_cache_if_overlaps(t->data, tensor_span_bytes(t));
+    }
+
+    void * ensure_src1_q8_1_cache_alloc(queue_ptr q) {
+        if (src1_q8_1_cache.ptr != nullptr) {
+            return src1_q8_1_cache.ptr;
+        }
+        if (q == nullptr) {
+            return nullptr;
+        }
+#ifdef GGML_SYCL_GRAPH
+        if (q->ext_oneapi_get_state() == sycl_ex::queue_state::recording) {
+            return nullptr;
+        }
+#endif
+        src1_q8_1_cache.ptr = ggml_sycl_malloc_device(SYCL_SRC1_Q8_1_CACHE_MAX_BYTES, *q);
+        src1_q8_1_cache.cap_bytes = src1_q8_1_cache.ptr != nullptr ? SYCL_SRC1_Q8_1_CACHE_MAX_BYTES : 0;
+        return src1_q8_1_cache.ptr;
+    }
+
+    void * try_claim_pending_src1_q8_1(const ggml_tensor * dst, int64_t ne00, int64_t ne11,
+                                       int64_t * out_padded_cols = nullptr) const {
+        if (dst == nullptr || src1_q8_1_cache.pending_dst != dst ||
+            src1_q8_1_cache.pending_ne00 != ne00 || src1_q8_1_cache.pending_ne11 != ne11 ||
+            src1_q8_1_cache.ptr == nullptr) {
+            return nullptr;
+        }
+        const int64_t padded_cols = src1_q8_1_cache.pending_padded_cols;
+        if (padded_cols < ne00 || padded_cols % QK8_1 != 0) {
+            return nullptr;
+        }
+        const size_t need_bytes = (size_t) ne11 * (size_t) (padded_cols / QK8_1) * sizeof(block_q8_1);
+        if (need_bytes == 0 || need_bytes > src1_q8_1_cache.cap_bytes) {
+            return nullptr;
+        }
+        if (out_padded_cols != nullptr) {
+            *out_padded_cols = padded_cols;
+        }
+        return src1_q8_1_cache.ptr;
+    }
+
+    void mark_pending_src1_q8_1_populated(const ggml_tensor * dst, int64_t ne00, int64_t ne11, int64_t padded_cols) {
+        if (dst == nullptr || src1_q8_1_cache.pending_dst != dst ||
+            src1_q8_1_cache.pending_ne00 != ne00 || src1_q8_1_cache.pending_ne11 != ne11 ||
+            src1_q8_1_cache.pending_padded_cols != padded_cols || src1_q8_1_cache.ptr == nullptr) {
+            return;
+        }
+        src1_q8_1_cache.src_ptr           = dst->data;
+        src1_q8_1_cache.src_bytes         = ggml_nbytes(dst);
+        src1_q8_1_cache.ne00              = ne00;
+        src1_q8_1_cache.ne11              = ne11;
+        src1_q8_1_cache.padded_cols       = padded_cols;
+        src1_q8_1_cache.valid             = true;
+        src1_q8_1_cache.pending_populated = true;
+    }
+
+    void invalidate_src1_q8_1_cache() {
+        src1_q8_1_cache.valid               = false;
+        src1_q8_1_cache.pending_dst         = nullptr;
+        src1_q8_1_cache.pending_ne00        = 0;
+        src1_q8_1_cache.pending_ne11        = 0;
+        src1_q8_1_cache.pending_padded_cols = 0;
+        src1_q8_1_cache.pending_populated   = false;
+    }
+
+    void invalidate_src1_q8_1_cache_if_overlaps(const void * ptr, size_t bytes) {
+        if (!src1_q8_1_cache.valid || ptr == nullptr || bytes == 0) {
+            return;
+        }
+        if (ranges_overlap(ptr, bytes, src1_q8_1_cache.src_ptr, src1_q8_1_cache.src_bytes)) {
+            src1_q8_1_cache.valid = false;
+        }
+    }
+
+    void invalidate_src1_q8_1_cache_if_overlaps(const ggml_tensor * t) {
+        if (!src1_q8_1_cache.valid || t == nullptr || t->data == nullptr) {
+            return;
+        }
+        invalidate_src1_q8_1_cache_if_overlaps(t->data, tensor_span_bytes(t));
     }
 
     queue_ptr stream(int device, int stream) {
@@ -569,6 +921,7 @@ struct ggml_backend_sycl_context {
     }
 
     std::unordered_map<std::string, sdpa_partition> sdpa_partitions;
+    std::unordered_map<dnnl_matmul_cache_key, dnnl_matmul_cache_entry, dnnl_matmul_cache_hash> matmul_cache;
 #endif
 
     // pool

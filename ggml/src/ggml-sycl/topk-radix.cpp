@@ -463,7 +463,11 @@ static void top_k_radix_split_f32_sycl(
     // Zero histogram, done counter and both emit counters. prefix/mask/need are seeded by
     // the first pass, which ignores the stored values.
     // The queue is in-order, so the passes below are already ordered after this fill.
-    SYCL_CHECK(CHECK_TRY_ERROR(main_stream->memset(state, 0, state_words * sizeof(uint32_t))));
+    main_stream->submit([&](sycl::handler & cgh) {
+        cgh.parallel_for(sycl::range<1>(state_words), [=](sycl::id<1> idx) {
+            state[idx[0]] = 0u;
+        });
+    });
 
     const sycl::range<1> block_dims(block_size);
     const sycl::range<1> grid_dims(nrows * nparts);

@@ -37,6 +37,12 @@ template <typename T> static __dpct_inline__ T op_tanh(T x) {
 #else
         return static_cast<T>(sycl::tanh(static_cast<float>(x)));
 #endif
+    } else if constexpr (std::is_same_v<T, float>) {
+        const float a = sycl::fabs(x);
+        // -2 / ln(2) * a <= 0 prevents exp2 overflow and saturates to +/-1 for large |x|
+        const float e = sycl::native::exp2(-2.8853900817779268f * a);
+        return (a < 1e-3f) ? (x * (1.0f - (1.0f / 3.0f) * x * x))
+                           : sycl::copysign((1.0f - e) / (1.0f + e), x);
     } else {
         return sycl::tanh(x);
     }

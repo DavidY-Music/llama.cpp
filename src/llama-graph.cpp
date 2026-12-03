@@ -267,6 +267,52 @@ bool llm_graph_input_batch_idxs::can_reuse(const llm_graph_params & params) {
     return idxs->ne[0] == params.ubatch.n_tokens;
 }
 
+void llm_graph_input_state_out_idxs::set_input(const llama_ubatch * ubatch) {
+    GGML_ASSERT(ggml_backend_buffer_is_host(idxs->buffer));
+
+    int64_t * data = (int64_t *) idxs->data;
+    if (sink_only) {
+        GGML_ASSERT(n_dst_rows > 0);
+        GGML_ASSERT(idxs->ne[0] == 1);
+        data[0] = n_dst_rows - 1;
+        return;
+    }
+
+    const int64_t n_tokens = ubatch->n_tokens;
+
+    GGML_ASSERT(ubatch->data != nullptr);
+    const auto & src_rows = use_state_out_row ? ubatch->data->embd_state_out_row : ubatch->data->batch_idxs;
+    GGML_ASSERT(src_rows.size() == (size_t) n_tokens);
+
+    if (!use_masked) {
+        GGML_ASSERT(idxs->ne[0] == n_tokens);
+        for (int64_t i = 0; i < n_tokens; ++i) {
+            const int64_t r = src_rows[i];
+            GGML_ASSERT(0 <= r && r < n_dst_rows);
+            data[i] = r;
+        }
+        return;
+    }
+
+    GGML_ASSERT(ubatch->output != nullptr);
+    int64_t n_written = 0;
+    for (int64_t k = 0; k < n_tokens; ++k) {
+        if (ubatch->output[k] != 0) {
+            GGML_ASSERT(n_written < idxs->ne[0]);
+            const int64_t r = src_rows[k];
+            GGML_ASSERT(0 <= r && r < n_dst_rows);
+            data[n_written++] = r;
+        }
+    }
+    GGML_ASSERT(n_written == idxs->ne[0]);
+}
+
+bool llm_graph_input_state_out_idxs::can_reuse(const llm_graph_params & params) {
+    const bool exp_sink = (use_masked && params.n_outputs == 0) || (params.h_nextn_dst != nullptr && !params.has_state_out_row);
+    const int64_t n_rows = exp_sink ? 1 : (use_masked ? (int64_t) params.n_outputs : (int64_t) params.ubatch.n_tokens);
+    return idxs != nullptr && sink_only == exp_sink && idxs->ne[0] == n_rows && use_state_out_row == params.has_state_out_row;
+}
+
 void llm_graph_input_pos::set_input(const llama_ubatch * ubatch) {
     if (ubatch->pos && pos) {
         const int64_t n_tokens = ubatch->n_tokens;
@@ -1525,11 +1571,66 @@ bool llm_graph_input_mem_hybrid_iswa_rel::can_reuse(const llm_graph_params & par
     return res;
 }
 
+struct llm_batch_topk_info {
+    bool     use_batch_topk = false;
+    int32_t  batch_topk     = 0;
+    uint32_t n_rows         = 0;
+};
+
+static llm_batch_topk_info get_batch_topk_info(
+        const llama_ubatch & ubatch,
+        const std::map<llama_seq_id, llama_sampler *> & samplers) {
+    llm_batch_topk_info info;
+    if (samplers.empty()) {
+        return info;
+    }
+    if (ubatch.n_tokens > 0 && (!ubatch.output || !ubatch.n_seq_id || !ubatch.seq_id)) {
+        return info;
+    }
+
+    bool all_seq_with_sampler = true;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (!ubatch.output[i]) {
+            continue;
+        }
+        ++info.n_rows;
+        if (ubatch.n_seq_id[i] <= 0 || ubatch.seq_id[i] == nullptr) {
+            all_seq_with_sampler = false;
+        } else {
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                if (samplers.count(ubatch.seq_id[i][j]) == 0) {
+                    all_seq_with_sampler = false;
+                    break;
+                }
+            }
+        }
+    }
+
+    int32_t batch_topk = 0;
+    bool use_batch_topk = all_seq_with_sampler;
+    for (const auto & entry : samplers) {
+        const int32_t k = llama_sampler_get_backend_top_k_only(entry.second);
+        if (k <= 0 || (batch_topk > 0 && k != batch_topk)) {
+            use_batch_topk = false;
+            break;
+        }
+        batch_topk = k;
+    }
+
+    info.use_batch_topk = use_batch_topk;
+    info.batch_topk     = use_batch_topk ? batch_topk : 0;
+    return info;
+}
+
 void llm_graph_input_sampling::set_input(const llama_ubatch * ubatch) {
+    if (use_batch_topk) {
+        return;
+    }
+
     // set the inputs only for the active samplers in the current ubatch
     std::unordered_set<llama_seq_id> active_samplers;
     for (uint32_t i = 0; i < ubatch->n_tokens; i++) {
-        if (ubatch->output[i]) {
+        if (ubatch->output[i] && ubatch->n_seq_id[i] > 0 && ubatch->seq_id[i] != nullptr) {
             llama_seq_id seq_id = ubatch->seq_id[i][0];
             active_samplers.insert(seq_id);
         }
@@ -1554,8 +1655,54 @@ bool llm_graph_input_sampling::can_reuse(const llm_graph_params & params) {
     }
 
     for (const auto & [seq_id, sampler] : params.samplers) {
-        if (samplers[seq_id] != sampler) {
+        const auto it = samplers.find(seq_id);
+        if (it == samplers.end() || it->second != sampler) {
             return false;
+        }
+    }
+
+    const auto topk_info = get_batch_topk_info(params.ubatch, params.samplers);
+    const bool next_use_batch_topk = topk_info.use_batch_topk &&
+        (topk_info.n_rows == 0 || params.res == nullptr || params.res->t_logits == nullptr || params.res->t_logits->ne[1] == (int64_t) topk_info.n_rows);
+    const int32_t next_batch_topk = next_use_batch_topk ? topk_info.batch_topk : 0;
+
+    return use_batch_topk == next_use_batch_topk && batch_topk == next_batch_topk;
+}
+
+bool llm_graph_params::samplers_allow_reuse(const llm_graph_params & other) const {
+    if (!ubatch.data || !other.ubatch.data ||
+        !ubatch.output || !other.ubatch.output ||
+        !ubatch.n_seq_id || !other.ubatch.n_seq_id ||
+        !ubatch.seq_id || !other.ubatch.seq_id) {
+        return false;
+    }
+
+    const auto lhs_topk = get_batch_topk_info(ubatch, samplers);
+    const auto rhs_topk = get_batch_topk_info(other.ubatch, other.samplers);
+
+    // batched top-k topology depends only on n_outputs, not per-token output or seq masks
+    if (lhs_topk.use_batch_topk && rhs_topk.use_batch_topk &&
+        (n_outputs == 0 || res == nullptr || res->t_logits == nullptr || res->t_logits->ne[1] == (int64_t) n_outputs)) {
+        return true;
+    }
+
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i] != other.ubatch.output[i]) {
+            return false;
+        }
+        if (ubatch.output[i]) {
+            if (ubatch.n_seq_id[i] != other.ubatch.n_seq_id[i]) {
+                return false;
+            }
+            if (ubatch.n_seq_id[i] > 0 &&
+                (ubatch.seq_id[i] == nullptr || other.ubatch.seq_id[i] == nullptr)) {
+                return false;
+            }
+            for (int32_t j = 0; j < ubatch.n_seq_id[i]; ++j) {
+                if (ubatch.seq_id[i][j] != other.ubatch.seq_id[i][j]) {
+                    return false;
+                }
+            }
         }
     }
 
@@ -1588,6 +1735,7 @@ void llm_graph_result::reset() {
     t_embd        = nullptr;
     t_embd_pooled = nullptr;
     t_h_nextn     = nullptr;
+    t_h_nextn_dev = nullptr;
 
     t_layer_inp.resize(LLAMA_MAX_LAYERS + 1);
     std::fill(t_layer_inp.begin(), t_layer_inp.end(), nullptr);
@@ -1597,6 +1745,8 @@ void llm_graph_result::reset() {
     t_sampled_logits.clear();
     t_candidates.clear();
     t_sampling_all.clear();
+    t_sampled_logits_batch = nullptr;
+    t_candidates_batch     = nullptr;
     t_moe_ids.clear();
 
     params = {};
@@ -1761,6 +1911,7 @@ llm_graph_context::llm_graph_context(const llm_graph_params & params) :
     layer_inp_src    (params.layer_inp_src),
     h_nextn_dev      (params.h_nextn_dev),
     h_nextn_src      (params.h_nextn_src),
+    h_nextn_dst      (params.h_nextn_dst),
     w_scales         (params.w_scales),
     samplers         (params.samplers),
     cb_func          (params.cb),
@@ -4698,21 +4849,63 @@ void llm_graph_context::build_layer_inp_dev() const {
 
 void llm_graph_context::build_h_nextn_dev() const {
     ggml_tensor * src = res->t_h_nextn;
-    if (h_nextn_dev == nullptr || src == nullptr) {
+    if (ubatch.data == nullptr) {
         return;
     }
 
-    // the device buffer is only enabled for the unmasked extraction, which has a row per batch token
-    GGML_ASSERT(src->ne[0] == h_nextn_dev->ne[0] && ggml_nrows(src) == n_tokens);
+    ggml_tensor * dst = nullptr;
+    bool use_state_out_row = false;
+    bool sink_only = false;
+    if (h_nextn_dst != nullptr) {
+        dst = h_nextn_dst;
+        if (!ubatch.data->embd_state_out_row.empty()) {
+            use_state_out_row = true;
+        } else {
+            sink_only = true;
+        }
+    } else if (h_nextn_dev != nullptr) {
+        dst = h_nextn_dev;
+    } else {
+        return;
+    }
 
-    auto inp = std::make_unique<llm_graph_input_batch_idxs>();
+    if (!sink_only && src == nullptr) {
+        return;
+    }
 
-    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_tokens);
+    bool use_masked = false;
+    if (!sink_only) {
+        GGML_ASSERT(src->ne[0] == dst->ne[0]);
+        const int64_t n_src_rows = ggml_nrows(src);
+        use_masked = cparams.embeddings_nextn_masked && n_src_rows == n_outputs;
+        if (use_masked && n_outputs == 0) {
+            sink_only = true;
+        } else if (!use_masked) {
+            GGML_ASSERT(n_src_rows == n_tokens);
+        }
+    }
+
+    const int64_t n_rows = sink_only ? 1 : (use_masked ? n_outputs : n_tokens);
+    GGML_ASSERT(n_rows <= dst->ne[1]);
+
+    auto inp = std::make_unique<llm_graph_input_state_out_idxs>();
+    inp->n_dst_rows = dst->ne[1];
+    inp->use_masked = use_masked;
+    inp->use_state_out_row = use_state_out_row;
+    inp->sink_only = sink_only;
+    inp->idxs = ggml_new_tensor_1d(ctx0, GGML_TYPE_I64, n_rows);
     ggml_set_input(inp->idxs);
+    ggml_set_name(inp->idxs, "h_nextn_dst_rows");
 
-    ggml_build_forward_expand(gf, ggml_set_rows(ctx0, h_nextn_dev, ggml_reshape_2d(ctx0, src, src->ne[0], n_tokens), inp->idxs));
+    ggml_tensor * src_2d = sink_only
+        ? ggml_view_2d(ctx0, dst, dst->ne[0], 1, dst->nb[1], (size_t) (dst->ne[1] - 1) * dst->nb[1])
+        : ggml_reshape_2d(ctx0, ggml_is_contiguous(src) ? src : ggml_cont(ctx0, src), src->ne[0], n_rows);
+    ggml_tensor * h_dev = ggml_set_rows(ctx0, dst, src_2d, inp->idxs);
+    ggml_build_forward_expand(gf, inp->idxs);
+    ggml_build_forward_expand(gf, h_dev);
 
     res->add_input(std::move(inp));
+    res->t_h_nextn_dev = sink_only ? nullptr : h_dev;
 }
 
 void llm_graph_context::build_sampling() const {
@@ -4723,24 +4916,53 @@ void llm_graph_context::build_sampling() const {
     std::array<ggml_tensor *, 2> outs;
     outs[0] = res->t_logits;
 
-    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers);
-    res->add_input(std::move(inp_sampling));
+    // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
+    GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
 
-    std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
-    uint32_t n_rows = 0;
-    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
-        if (ubatch.output[i]) {
-            sampling_rows[ubatch.seq_id[i][0]].push_back(n_rows++);
-        }
-    }
+    const auto topk_info = get_batch_topk_info(ubatch, samplers);
+    const uint32_t n_rows = topk_info.n_rows;
+    const bool use_batch_topk = topk_info.use_batch_topk && (n_rows == 0 || res->t_logits->ne[1] == (int64_t) n_rows);
+    const int32_t batch_topk = use_batch_topk ? topk_info.batch_topk : 0;
+
+    auto inp_sampling = std::make_unique<llm_graph_input_sampling>(samplers, use_batch_topk, batch_topk);
+    res->add_input(std::move(inp_sampling));
 
     res->t_sampled.resize(n_rows, nullptr);
     res->t_sampled_probs.resize(n_rows, nullptr);
     res->t_sampled_logits.resize(n_rows, nullptr);
     res->t_candidates.resize(n_rows, nullptr);
 
-    // res->t_logits will contain logits for all tokens that want the logits calculated (logits=1 or output=1)
-    GGML_ASSERT(res->t_logits != nullptr && "missing t_logits tensor");
+    if (use_batch_topk) {
+        if (n_rows == 0) {
+            return;
+        }
+        const int64_t k_eff = std::min<int64_t>(batch_topk, res->t_logits->ne[0]);
+        ggml_tensor * top_k_ids = ggml_top_k(ctx0, res->t_logits, k_eff);
+        ggml_set_name(top_k_ids, "top_k_batch");
+
+        ggml_tensor * logits_3d = ggml_reshape_3d(ctx0, res->t_logits, 1, res->t_logits->ne[0], n_rows);
+        ggml_tensor * top_k_vals = ggml_get_rows(ctx0, logits_3d, top_k_ids);
+        ggml_set_name(top_k_vals, "top_k_rows_batch");
+
+        ggml_build_forward_expand(gf, top_k_vals);
+
+        res->t_sampling_all.push_back(top_k_ids);
+        res->t_sampling_all.push_back(top_k_vals);
+        res->t_candidates_batch     = top_k_ids;
+        res->t_sampled_logits_batch = top_k_vals;
+        return;
+    }
+
+    std::map<llama_seq_id, std::vector<uint32_t>> sampling_rows;
+    uint32_t row_idx = 0;
+    for (uint32_t i = 0; i < ubatch.n_tokens; ++i) {
+        if (ubatch.output[i]) {
+            if (ubatch.n_seq_id[i] > 0 && ubatch.seq_id[i] != nullptr) {
+                sampling_rows[ubatch.seq_id[i][0]].push_back(row_idx);
+            }
+            ++row_idx;
+        }
+    }
 
     // the padding row gives the chains without a row of the ubatch a valid input, even with no output at all
     ggml_tensor * logits_t = ggml_pad(ctx0, res->t_logits, 0, 1, 0, 0);

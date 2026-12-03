@@ -3,8 +3,43 @@
 
 #include <algorithm>
 
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+// Weight formats accepted by DnnlGemmWrapper::row_gemm F16 prefill path via ggml_get_to_fp16_sycl().
+static bool ggml_sycl_dnnl_glu_supports_weight_type(ggml_type type) {
+    switch (type) {
+        case GGML_TYPE_F16:
+        case GGML_TYPE_Q1_0:
+        case GGML_TYPE_Q2_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_Q4_1:
+        case GGML_TYPE_Q5_0:
+        case GGML_TYPE_Q5_1:
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q2_K:
+        case GGML_TYPE_Q3_K:
+        case GGML_TYPE_Q4_K:
+        case GGML_TYPE_Q5_K:
+        case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ1_M:
+        case GGML_TYPE_IQ2_XXS:
+        case GGML_TYPE_IQ2_XS:
+        case GGML_TYPE_IQ2_S:
+        case GGML_TYPE_IQ3_XXS:
+        case GGML_TYPE_IQ3_S:
+        case GGML_TYPE_IQ4_XS:
+        case GGML_TYPE_IQ4_NL:
+        case GGML_TYPE_MXFP4:
+        case GGML_TYPE_NVFP4:
+            return true;
+        default:
+            return false;
+    }
+}
+#endif
+
 // mul_mat(gate) + mul_mat(up) + GLU: graph shape and tensor properties only. Backend state
-// (weight layout, split buffers, DMMV) is checked by ggml_sycl_op_mul_mat_glu_fused().
+// (weight layout, split buffers, DMMV) is checked by ggml_sycl_mul_mat_glu_fused().
 static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const ggml_tensor * up,
                                               const ggml_tensor * glu) {
     // the fused epilogue implements these two; the rest fall back to the standalone GLU kernels
@@ -32,15 +67,42 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
 
+    // one 2D matrix in, a plain column stride out: no broadcast or padding
+    if (!ggml_is_contiguous(wu) || !ggml_is_contiguous(wg) || !ggml_is_contiguous(act) ||
+        !ggml_is_contiguous(glu)) {
+        return false;
+    }
+    if (act->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
+        return false;
+    }
+    if (act->ne[2] != 1 || act->ne[3] != 1 || wu->ne[2] != 1 || wu->ne[3] != 1) {
+        return false;
+    }
+    // the kernel writes rows [0, wu->ne[1]) of each glu column, strided by glu->ne[0]
+    if (glu->ne[0] != wu->ne[1] || glu->ne[1] != act->ne[1]) {
+        return false;
+    }
+
+#if GGML_SYCL_DNNL && defined(GGML_SYCL_F16)
+    // Prefill path via oneDNN row_gemm post_ops; runtime backend guards are checked in ggml_sycl_mul_mat_glu_dnnl().
+    if (act->ne[1] >= 64) {
+        return gate->type == GGML_TYPE_F32 && up->type == GGML_TYPE_F32 &&
+               ggml_sycl_dnnl_glu_supports_weight_type(wu->type) &&
+               ggml_sycl_dnnl_glu_supports_weight_type(wg->type);
+    }
+#endif
+
     // fused K-quant GEMVs walk whole QK_K super-blocks: the reorder kernel covers same-type
     // q4_K, the plain-layout kernel covers q5_K / iq4_xs pairs incl. mixed gate/up types
     const bool reorder_pair = wu->type == GGML_TYPE_Q4_K && wg->type == GGML_TYPE_Q4_K;
     const bool plain_pair   = (wu->type == GGML_TYPE_Q5_K || wu->type == GGML_TYPE_IQ4_XS) &&
                             (wg->type == GGML_TYPE_Q5_K || wg->type == GGML_TYPE_IQ4_XS);
 #ifdef GGML_SYCL_MMVQ_HAS_XMX
-    // same-type pairs of the types of the XMX kernels, which also take a few more columns
-    // (the XMX kernels walk whole QK_K super-blocks, so they need rows of a multiple of QK_K)
-    const bool xmx_pair = wu->type == wg->type && ggml_sycl_xmx_supports_type(wu->type) && wu->ne[0] % QK_K == 0;
+    // XMX kernels cover same-type pairs and mixed Q4_K/Q6_K pairs (weights walk whole QK_K super-blocks).
+    const bool xmx_mixed = (wu->type == GGML_TYPE_Q4_K && wg->type == GGML_TYPE_Q6_K) ||
+                           (wu->type == GGML_TYPE_Q6_K && wg->type == GGML_TYPE_Q4_K);
+    const bool xmx_pair = (((wu->type == wg->type) && ggml_sycl_xmx_supports_type(wu->type)) || xmx_mixed) &&
+                          wu->ne[0] % QK_K == 0;
 #else
     const bool xmx_pair = false;
 #endif // GGML_SYCL_MMVQ_HAS_XMX
@@ -58,21 +120,6 @@ static bool ggml_sycl_should_fuse_mul_mat_glu(const ggml_tensor * gate, const gg
         return false;
     }
 
-    // one 2D reorder-layout matrix in, a plain column stride out: no broadcast or padding
-    if (!ggml_is_contiguous(wu) || !ggml_is_contiguous(wg) || !ggml_is_contiguous(act) ||
-        !ggml_is_contiguous(glu)) {
-        return false;
-    }
-    if (act->type != GGML_TYPE_F32 || glu->type != GGML_TYPE_F32) {
-        return false;
-    }
-    if (act->ne[2] != 1 || act->ne[3] != 1 || wu->ne[2] != 1 || wu->ne[3] != 1) {
-        return false;
-    }
-    // the kernel writes rows [0, wu->ne[1]) of each glu column, strided by glu->ne[0]
-    if (glu->ne[0] != wu->ne[1] || glu->ne[1] != act->ne[1]) {
-        return false;
-    }
     // mat-vec only: one column per decoded token, up to the batch the reorder kernels cover
     const int max_cols = xmx_pair ? std::max(MMVQ_MAX_BATCH_SIZE, g_ggml_sycl_xmx_glu_max_cols) : MMVQ_MAX_BATCH_SIZE;
     if (act->ne[1] > max_cols) {
@@ -145,6 +192,62 @@ bool ggml_sycl_can_fuse(const ggml_cgraph * cgraph, int node_idx, std::initializ
 
     if (!ggml_can_fuse(cgraph, node_idx, ops)) {
         return false;
+    }
+
+    if (ops.size() == 3 && ops.begin()[0] == GGML_OP_RMS_NORM &&
+        ops.begin()[1] == GGML_OP_MUL && ops.begin()[2] == GGML_OP_ROPE) {
+        const ggml_tensor * rms_norm = cgraph->nodes[node_idx];
+        const ggml_tensor * mul      = cgraph->nodes[node_idx + 1];
+        const ggml_tensor * rope     = cgraph->nodes[node_idx + 2];
+
+        const ggml_tensor * x = rms_norm->src[0];
+        if (!x || x->type != GGML_TYPE_F32 || rms_norm->type != GGML_TYPE_F32 ||
+            mul->src[0]->type != GGML_TYPE_F32 || mul->src[1]->type != GGML_TYPE_F32 ||
+            mul->type != GGML_TYPE_F32 || rope->type != GGML_TYPE_F32 || rope->src[0] != mul) {
+            return false;
+        }
+        if (x->nb[0] != sizeof(float) || rope->nb[0] != sizeof(float) ||
+            !ggml_is_contiguous_rows(x) || !ggml_is_contiguous_rows(rope)) {
+            return false;
+        }
+
+        const ggml_tensor * mul_w = (mul->src[0] == rms_norm) ? mul->src[1] : mul->src[0];
+        if (!mul_w || !ggml_are_same_shape(x, mul) ||
+            mul_w->ne[0] != x->ne[0] || ggml_nrows(mul_w) != 1 || !ggml_is_contiguous(mul_w)) {
+            return false;
+        }
+
+        if (!rope->src[1] || rope->src[1]->type != GGML_TYPE_I32 || !ggml_is_contiguous(rope->src[1]) ||
+            (rope->src[2] != nullptr && (rope->src[2]->type != GGML_TYPE_F32 || !ggml_is_contiguous(rope->src[2])))) {
+            return false;
+        }
+
+        const int mode   = ((const int32_t *) rope->op_params)[2];
+        const int n_dims = ((const int32_t *) rope->op_params)[1];
+        const int n_offs = ((const int32_t *) rope->op_params)[15];
+        if ((mode != 0 && mode != GGML_ROPE_TYPE_NEOX) ||
+            x->ne[0] <= 0 || x->ne[0] > 512 || (x->ne[0] % 2) != 0 ||
+            n_offs < 0 || n_dims < 0 || (n_dims % 2) != 0 || (n_offs % 2) != 0 ||
+            n_offs + n_dims > x->ne[0] || !ggml_are_same_shape(x, rope)) {
+            return false;
+        }
+
+        const auto overlaps = [](const ggml_tensor * a, const ggml_tensor * b) {
+            if (!a || !b || !a->data || !b->data) {
+                return false;
+            }
+            return ggml_backend_sycl_context::ranges_overlap(
+                a->data, ggml_backend_sycl_context::tensor_span_bytes(a),
+                b->data, ggml_backend_sycl_context::tensor_span_bytes(b));
+        };
+        const bool safe_inplace_x = rope->data == x->data &&
+            x->nb[0] == rope->nb[0] && x->nb[1] == rope->nb[1] &&
+            x->nb[2] == rope->nb[2] && x->nb[3] == rope->nb[3];
+        if ((!safe_inplace_x && overlaps(rope, x)) ||
+            overlaps(rope, mul_w) || overlaps(rope, rope->src[1]) || overlaps(rope, rope->src[2])) {
+            return false;
+        }
+        return true;
     }
 
     if ((ops.size() == 2 || ops.size() == 3) && ops.begin()[0] == GGML_OP_RMS_NORM && ops.begin()[1] == GGML_OP_MUL) {

@@ -22,6 +22,12 @@ bool ggml_sycl_flash_attn_ext_supported(int device, const ggml_tensor * dst);
 // Reports if flash attention runs this node with the oneDNN kernel
 bool ggml_sycl_flash_attn_ext_uses_onednn(int device, const ggml_tensor * dst);
 
+// Reports if flash attention consumes an unmaterialized CAUSAL_BR or SWA_BR mask directly
+bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask(int device, const ggml_tensor * dst);
+
+// Reports if flash attention consumes a 16B br_meta header from device mask buffer (SYCL-graph safe)
+bool ggml_sycl_flash_attn_ext_consumes_unmaterialized_mask_graph_safe(int device, const ggml_tensor * dst);
+
 // Scratch that flash attention needs beyond the output tensor
 struct ggml_sycl_fattn_extra {
     uintptr_t K_buffer_ptr     = 0;   // F16 copy of the K cache

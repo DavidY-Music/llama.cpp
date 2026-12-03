@@ -112,6 +112,124 @@ static void set_rows_sycl_q(const char * __restrict__ src0_d,
     GGML_UNUSED(nb13);
 }
 
+template <typename TIn, typename TIdx>
+static void set_rows_sycl_q8_0(const char * __restrict__ src0_d,
+                               const TIdx * __restrict__ src1_d,
+                               block_q8_0 * __restrict__ dst_d,
+                               const int64_t ne00,
+                               const int64_t ne01,
+                               const int64_t ne02,
+                               const int64_t ne03,
+                               const int64_t ne10,
+                               const int64_t ne11,
+                               const int64_t ne12,
+                               const int64_t ne13,
+                               const int64_t ne1,
+                               const size_t  nb00,
+                               const size_t  nb01,
+                               const size_t  nb02,
+                               const size_t  nb03,
+                               const size_t  nb10,
+                               const size_t  nb11,
+                               const size_t  nb12,
+                               const size_t  nb13,
+                               const size_t  nb1,
+                               const size_t  nb2,
+                               const size_t  nb3,
+                               queue_ptr     stream) {
+    GGML_ASSERT(ne00 % QK8_0 == 0);
+    if (ne00 <= 0 || ne01 <= 0 || ne02 <= 0 || ne03 <= 0) {
+        return;
+    }
+
+    constexpr int SG_SIZE    = 16;
+    constexpr int wg_size    = 64;
+    constexpr int sgs_per_wg = wg_size / SG_SIZE;
+
+    const int64_t blocks_per_row = ne00 / QK8_0;
+    constexpr int64_t int32_max  = std::numeric_limits<int32_t>::max();
+    constexpr int64_t max_blocks = int32_max / SG_SIZE;
+
+    const bool can_fast =
+        nb00 == sizeof(TIn) &&
+        blocks_per_row > 0 && blocks_per_row <= max_blocks &&
+        ne01 > 0 && ne01 <= max_blocks / blocks_per_row &&
+        ne02 > 0 && ne02 <= max_blocks / (blocks_per_row * ne01) &&
+        ne03 > 0 && ne03 <= max_blocks / (blocks_per_row * ne01 * ne02) &&
+        ne11 > 0 && ne11 <= int32_max &&
+        ne12 > 0 && ne12 <= int32_max;
+
+    if (!can_fast) {
+        set_rows_sycl_q<TIn, TIdx, block_q8_0, QK8_0, cpy_blck_f32_q8_0>(
+            src0_d, src1_d, dst_d, ne00, ne01, ne02, ne03,
+            ne10, ne11, ne12, ne13, nb00, nb01,
+            nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
+        return;
+    }
+
+    const int64_t total_blocks = blocks_per_row * ne01 * ne02 * ne03;
+    if (total_blocks <= 0) {
+        return;
+    }
+
+    const int64_t     num_wgs           = ceil_div(static_cast<size_t>(total_blocks), sgs_per_wg);
+    const sycl::uint3 blocks_per_row_fd = init_fastdiv_values(static_cast<uint64_t>(blocks_per_row));
+    const sycl::uint3 ne01_fd           = init_fastdiv_values(static_cast<uint64_t>(ne01));
+    const sycl::uint3 ne02_fd           = init_fastdiv_values(static_cast<uint64_t>(ne02));
+    const sycl::uint3 ne11_fd           = init_fastdiv_values(static_cast<uint64_t>(ne11));
+    const sycl::uint3 ne12_fd           = init_fastdiv_values(static_cast<uint64_t>(ne12));
+
+    stream->parallel_for(
+        sycl::nd_range<1>(static_cast<size_t>(num_wgs) * wg_size, wg_size),
+        [=](sycl::nd_item<1> item) [[sycl::reqd_sub_group_size(SG_SIZE)]] {
+            const auto     sg           = item.get_sub_group();
+            const uint32_t lane_id      = sg.get_local_linear_id();
+            const int64_t  sg_global_id = static_cast<int64_t>(item.get_group(0)) * sgs_per_wg +
+                                          static_cast<int64_t>(sg.get_group_linear_id());
+            if (sg_global_id >= total_blocks) {
+                return;
+            }
+
+            sycl::uint2    rem        = fast_div_modulo(static_cast<uint32_t>(sg_global_id), blocks_per_row_fd);
+            const uint32_t ib_in_row  = rem.y();
+            rem                       = fast_div_modulo(rem.x(), ne01_fd);
+            const uint32_t i01        = rem.y();
+            rem                       = fast_div_modulo(rem.x(), ne02_fd);
+            const uint32_t i02        = rem.y();
+            const uint32_t i03        = rem.x();
+            const uint32_t i12        = fastmodulo(i03, ne12_fd);
+            const uint32_t i11        = fastmodulo(i02, ne11_fd);
+            const uint32_t i10        = i01;
+
+            const size_t  src1_offset = static_cast<size_t>(i10) * nb10 + static_cast<size_t>(i11) * nb11 + static_cast<size_t>(i12) * nb12;
+            const int64_t dst_row     = *reinterpret_cast<const TIdx *>(reinterpret_cast<const char *>(src1_d) + src1_offset);
+            if (dst_row < 0 || dst_row >= ne1) {
+                return;
+            }
+
+            const char * src_block = src0_d + static_cast<size_t>(i01) * nb01 + static_cast<size_t>(i02) * nb02 +
+                                     static_cast<size_t>(i03) * nb03 + static_cast<size_t>(ib_in_row) * QK8_0 * sizeof(TIn);
+            block_q8_0 * dsti = reinterpret_cast<block_q8_0 *>(
+                reinterpret_cast<char *>(dst_d) + static_cast<size_t>(dst_row) * nb1 +
+                static_cast<size_t>(i02) * nb2 + static_cast<size_t>(i03) * nb3) + ib_in_row;
+            const TIn * xi = reinterpret_cast<const TIn *>(src_block);
+
+            // 16 lanes cooperatively quantize one 32-element Q8_0 block (2 elements per lane), matching cpy_blck_f32_q8_0
+            const float v0   = static_cast<float>(xi[lane_id]);
+            const float v1   = static_cast<float>(xi[lane_id + 16]);
+            float       amax = sycl::fmax(sycl::fabs(v0), sycl::fabs(v1));
+            amax             = sycl::reduce_over_group(sg, amax, sycl::maximum<>());
+
+            const float d  = div_correctly_rounded(amax, 127.0f);
+            const float id = amax != 0.0f ? div_correctly_rounded(127.0f, amax) : 0.0f;
+            if (lane_id == 0) {
+                dsti->d = d;
+            }
+            dsti->qs[lane_id]      = static_cast<int8_t>(static_cast<int>(sycl::rint(v0 * id)));
+            dsti->qs[lane_id + 16] = static_cast<int8_t>(static_cast<int>(sycl::rint(v1 * id)));
+        });
+}
+
 template<typename blockType>
 using quantize_row_qk_t = void (*)(const float *, blockType *, int64_t);
 
@@ -375,9 +493,9 @@ static void set_rows_sycl(ggml_backend_sycl_context & ctx, const ggml_tensor * s
             );
             break;
         case GGML_TYPE_Q8_0:
-            set_rows_sycl_q<TIn, TIdx, block_q8_0, QK8_0, cpy_blck_f32_q8_0>(
-                src0_d, src1_d, (block_q8_0 *) dst->data, ne00, ne01, ne02, ne03,
-                ne10, ne11, ne12, ne13, nb00, nb01,
+            set_rows_sycl_q8_0<TIn, TIdx>(
+                src0_d, src1_d, static_cast<block_q8_0 *>(dst->data), ne00, ne01, ne02, ne03,
+                ne10, ne11, ne12, ne13, ne1, nb00, nb01,
                 nb02, nb03, nb10, nb11, nb12, nb13, nb1, nb2, nb3, stream);
             break;
         case GGML_TYPE_Q1_0:

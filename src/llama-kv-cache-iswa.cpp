@@ -139,6 +139,13 @@ void llama_kv_cache_iswa::seq_div(llama_seq_id seq_id, llama_pos p0, llama_pos p
     kv_swa ->seq_div(seq_id, p0, p1, d);
 }
 
+bool llama_kv_cache_iswa::seq_compact_range(llama_seq_id seq_id, llama_pos p0, llama_pos p1) {
+    const bool res_base = kv_base->seq_compact_range(seq_id, p0, p1);
+    const bool res_swa  = kv_swa ->seq_compact_range(seq_id, p0, p1);
+
+    return res_base && res_swa;
+}
+
 llama_pos llama_kv_cache_iswa::seq_pos_min(llama_seq_id seq_id) const {
     // the base cache is a superset of the SWA cache, so we can just check the SWA cache
     return kv_swa->seq_pos_min(seq_id);
