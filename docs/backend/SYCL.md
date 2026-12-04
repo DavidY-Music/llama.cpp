@@ -842,6 +842,9 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 | UR_L0_ENABLE_RELAXED_ALLOCATION_LIMITS | 0 (default) or 1 | Allow SYCL/Unified Runtime Level Zero device allocations larger than 4 GiB. llama.cpp's direct Level Zero allocation path requests the relaxed maximum-size limit itself when GGML_SYCL_USE_LEVEL_ZERO_API=1. |
 | GGML_SYCL_USM_SYSTEM | 0 (default) or 1 | Enable experimental support for [USM system allocations](https://github.khronos.org/SYCL_Reference/iface/usm_basic_concept.html#system-allocations) for large GPU buffers. This requires enough host memory for model weights and caches, an Intel Xe2+ GPU such as BMG or newer and supported on Linux only, with CONFIG_DRM_XE_GPUSVM enabled. |
 | GGML_SYCL_BMG_VRAM_CHECK | 1 (default) or 0 | Workaround for BMG (Arc B-series) GPUs, where the Level Zero driver accepts device allocations beyond VRAM and moves the overflow to system RAM, which can exhaust host memory when a model does not fit (e.g. `-ngl 999`, see https://github.com/intel/compute-runtime/issues/1047). When enabled, a model or split buffer that does not fit in the device's free memory is refused and the model load fails with an error. Set to 0 to disable. |
+| LLAMA_CAUSAL_BR_SKIP_MASK | 0 or 1 (default) | Enable the bottom-right causal/SWA/tree metadata skip path in `llama_kv_cache` so supported backends avoid uploading dense KV attention masks. |
+| LLAMA_CAUSAL_BR_DECODE | 0 or 1 (default) | Extend the bottom-right causal mask-skip fast path to single-token decode (`n_tps == 1`). |
+| LLAMA_SWA_BR_SKIP_MASK | 0 or 1 (default) | Enable the bottom-right ring-window mask-skip fast path for sliding-window attention layers (`n_kv <= 8192`). |
 
 1. <a id="sycl-graph-footnote"></a>SYCL Graph support (`GGML_SYCL_ENABLE_GRAPH=1`) is limited to single-GPU workloads and may also depend on the model architecture and kernels in use.
    Performance depends on how often a recorded graph can be reused, which will vary by workload.
@@ -859,6 +862,8 @@ User can use the device management in [docs/multi-gpu.md](https://github.com/ggm
 Attention dispatches on shape and hardware.
 
 DPAS is the quantized path. q4_0 or q8_0 KV cache, decode and batches up to 31 tokens, Xe2 and newer only. It issues dpas straight on the quantized blocks and never materialises an f16 copy. vISA gets used here because joint_matrix has no s4 type.
+
+DPAS prefill (`fattn-dpas-prefill`) on Xe2 also reads `q8_0` K/V directly during prompt processing for head size 256 (and short batches up to 137 query tokens at head size 512, or as fallback when oneDNN SDPA is unavailable).
 
 oneDNN does XMX through SDPA but converts KV to f16 first, so it ends up on prefill: 32+ tokens and 1K+ keys. MKL is the prompt processing equivalent through oneMKL GEMM, also f16.
 
@@ -969,6 +974,8 @@ Pass these via `CXXFLAGS` or add a one-off `#define` to enable a flag on the spo
   If you are not familiar with the SYCL compiler principle of JIT and AOT, please don't use it.
 
   To restore, you need to remove the local cache: `~/.cache/libsycl_cache/` and execute `unset SYCL_CACHE_PERSISTENT` in running time.
+
+  On Intel GPU Linux systems, Intel Compute Runtime already enables `NEO_CACHE_PERSISTENT=1` by default (storing compiled IGC kernels in `~/.cache/neo_compiler_cache/`), which caches driver and oneDNN JIT compilations without setting `SYCL_CACHE_PERSISTENT=1`. Avoid setting `IGC_*` environment variables in production, as Compute Runtime disables the compiler cache when any `IGC_*` variable is present.
 
 - How to use iGPU and dGPU in same time?
 

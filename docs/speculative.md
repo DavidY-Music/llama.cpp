@@ -327,6 +327,30 @@ Use exactly one of these options:
                                         (use --list-devices to see available devices)
 ```
 
+### Tree Speculative Parameters (MTP)
+
+`draft-mtp` supports branched tree drafting verified in a single unified target sequence (via ancestor bitmasks, without allocating extra KV sequences per branch). With `--spec-draft-sampling probabilistic`, sibling branches at the root are sampled without replacement and verified by tree rejection sampling.
+
+```
+--spec-tree-strategy                    STRATEGY
+                                        tree speculative decoding strategy for MTP: none (linear), tree2_root (tree2), tree2_any, tree3_best_first (tree3) (default: tree3_best_first)
+                                        (env: LLAMA_ARG_SPEC_TREE_STRATEGY)
+--spec-tree-branches                    N
+                                        max branch sequences for tree speculative decoding (1..6, 1 = linear, default: 3)
+                                        (env: LLAMA_ARG_SPEC_TREE_BRANCHES)
+--spec-tree-verify-max                  N
+                                        max target verify tokens including root for tree speculative decoding (2..16, default: 8)
+                                        (env: LLAMA_ARG_SPEC_TREE_VERIFY_MAX)
+--spec-tree-p-min                       P
+                                        minimum cumulative probability threshold for tree speculative expansion (0.0..1.0, default: 0.12)
+                                        (env: LLAMA_ARG_SPEC_TREE_P_MIN)
+```
+
+Runtime environment toggles:
+
+- `LLAMA_TREE_T22C`: enabled by default; set to `0`, `false`, or `off` to disable EV/cliff pruning in tree expansion.
+- `LLAMA_GPU_VERIFY_TOPK`: enabled by default; offloads top-k filtering to the GPU during server speculative verify when full pre-sample logits are not needed. Set to `0` to disable.
+
 ### Draft Model CPU Scheduling Parameters
 
 ```

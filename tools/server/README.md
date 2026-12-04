@@ -280,6 +280,10 @@ For the full list of features, please refer to [server's changelog](https://gith
 | `--spec-draft-ngl, -ngld, --gpu-layers-draft, --n-gpu-layers-draft N` | max. number of draft model layers to store in VRAM, either an exact number, 'auto', or 'all' (default: auto)<br/>(env: LLAMA_ARG_N_GPU_LAYERS_DRAFT) |
 | `--spec-draft-model, -md, --model-draft FNAME` | draft model for speculative decoding (default: unused)<br/>(env: LLAMA_ARG_SPEC_DRAFT_MODEL) |
 | `--spec-type none,draft-simple,draft-eagle3,draft-mtp,draft-dflash,draft-dspark,draft-dflash2,draft-lilicorr,ngram-simple,ngram-map-k,ngram-map-k4v,ngram-mod,ngram-cache` | comma-separated list of types of speculative decoding to use (default: none)<br/><br/>(env: LLAMA_ARG_SPEC_TYPE) |
+| `--spec-tree-strategy STRATEGY` | tree speculative decoding strategy for MTP: none (linear), tree2_root (tree2), tree2_any, tree3_best_first (tree3) (default: tree3_best_first)<br/>(env: LLAMA_ARG_SPEC_TREE_STRATEGY) |
+| `--spec-tree-branches N` | max branch sequences for tree speculative decoding (1..6, 1 = linear, default: 3)<br/>(env: LLAMA_ARG_SPEC_TREE_BRANCHES) |
+| `--spec-tree-verify-max N` | max target verify tokens including root for tree speculative decoding (2..16, default: 8)<br/>(env: LLAMA_ARG_SPEC_TREE_VERIFY_MAX) |
+| `--spec-tree-p-min P` | minimum cumulative probability threshold for tree speculative expansion (0.0..1.0, default: 0.12)<br/>(env: LLAMA_ARG_SPEC_TREE_P_MIN) |
 | `--spec-ngram-mod-n-min N` | minimum number of ngram tokens to use for ngram-based speculative decoding (default: 48) |
 | `--spec-ngram-mod-n-max N` | maximum number of ngram tokens to use for ngram-based speculative decoding (default: 64) |
 | `--spec-ngram-mod-n-match N` | ngram-mod lookup length (default: 24) |
